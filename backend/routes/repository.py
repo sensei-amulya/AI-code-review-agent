@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 import os
 
 from services.neo4j_service import (
@@ -6,12 +6,25 @@ from services.neo4j_service import (
     get_node_details
 )
 from config import REPO_FOLDER
+from detectors.language_validator import validate_language
 from services.repository_scanner import scan_repository
 from services.dependency_parser import parse_dependencies
 from services.review_service import analyze_repository
 from services.retriever_service import retrieve_chunks
+from services.faiss_service import load_repo_metadata
+from services.file_service import read_file
+from services.graph_builder import build_local_graph, save_local_graph
+from services.parser_service import parse_repository
 
 repository_bp = Blueprint("repository", __name__)
+
+def _resolve_language(repo_id):
+    lang = request.args.get("language")
+    if lang:
+        return validate_language(lang)
+    meta = load_repo_metadata(repo_id) or {}
+    return validate_language(meta.get("language") or "python")
+
 
 @repository_bp.route("/repository/<repo_id>/files", methods=["GET"])
 def list_repository_files(repo_id):
@@ -24,11 +37,17 @@ def list_repository_files(repo_id):
             "message": "Repository not found"
         }), 404
 
-    scan_result = scan_repository(repo_path)
+    try:
+        lang = _resolve_language(repo_id)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    scan_result = scan_repository(repo_path, language=lang)
 
     return jsonify({
         "success": True,
         "repo_id": repo_id,
+        "language": lang,
         "total_files": scan_result["total_files"],
         "code_files": scan_result["code_files"],
         "metadata_files": scan_result["metadata_files"]
@@ -45,24 +64,27 @@ def get_dependencies(repo_id):
             "message": "Repository not found"
         }), 404
 
+    try:
+        lang = _resolve_language(repo_id)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
     # Step 1: Scan repository
-    scan_result = scan_repository(repo_path)
+    scan_result = scan_repository(repo_path, language=lang)
 
     # Step 2: Parse dependencies
     dependencies = parse_dependencies(
         repo_path,
-        scan_result["metadata_files"]
+        scan_result["metadata_files"],
+        language=lang,
     ) 
     
     return jsonify({
         "success": True,
         "repo_id": repo_id,
+        "language": lang,
         "dependencies": dependencies
     })
-
-from flask import request
-from services.file_service import read_file
-
 
 @repository_bp.route("/repository/<repo_id>/file", methods=["GET"])
 def get_file(repo_id):
@@ -102,11 +124,17 @@ def analyze(repo_id):
                 "message": "Repository not found"
             }), 404
 
-        result = analyze_repository(repo_id,repo_path)
+        try:
+            lang = _resolve_language(repo_id)
+        except ValueError as exc:
+            return jsonify({"success": False, "message": str(exc)}), 400
+
+        result = analyze_repository(repo_id, repo_path, language=lang)
 
         return jsonify({
             "success": True,
             "repo_id": repo_id,
+            "language": lang,
             "analysis": result
         })
 
@@ -137,12 +165,22 @@ def repository_graph(repo_id):
 
     graph = get_repository_graph(repo_id)
 
+    if not graph.get("nodes"):
+        repo_path = os.path.join(REPO_FOLDER, repo_id)
+        if os.path.isdir(repo_path):
+            lang = _resolve_language(repo_id)
+            scan = scan_repository(repo_path, language=lang)
+            parsed = parse_repository(repo_path, scan["code_files"], language=lang)
+            deps = parse_dependencies(repo_path, scan["metadata_files"], language=lang, parsed_files=parsed)
+            graph = build_local_graph(repo_id, parsed, deps, lang)
+            save_local_graph(repo_id, graph)
+
     return jsonify({
         "success": True,
         "graph": graph
     })
 
-@repository_bp.route("/node/<node_id>", methods=["GET"])
+@repository_bp.route("/node/<path:node_id>", methods=["GET"])
 def node_details(node_id):
 
     details = get_node_details(node_id)

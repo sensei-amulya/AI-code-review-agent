@@ -1,54 +1,57 @@
-from flask import Blueprint, request, jsonify
-import os
+"""ZIP repository upload and initial analysis route."""
 
-from services.zip_service import save_zip, extract_zip
+import os
+from flask import Blueprint, jsonify, request
+
 from config import REPO_FOLDER
+from detectors.language_validator import validate_language
+from services.review_service import analyze_repository
+from services.zip_service import extract_zip, save_zip
 
 upload_bp = Blueprint("upload", __name__)
 
 
 @upload_bp.route("/upload", methods=["POST"])
 def upload_repository():
-    
-
-    # Check if file exists in request
     if "file" not in request.files:
         return jsonify({"success": False, "error": "No file uploaded"}), 400
 
     file = request.files["file"]
-
-    # Check if filename is empty
     if file.filename == "":
         return jsonify({"success": False, "error": "No file selected"}), 400
 
-    # Allow only ZIP files
     if not file.filename.lower().endswith(".zip"):
-        return jsonify({
-            "success": False,
-            "error": "Only ZIP files are allowed."
-        }), 400
+        return jsonify({"success": False, "error": "Only ZIP files are allowed."}), 400
 
     try:
-        # Step 1: Save uploaded ZIP temporarily
-        zip_path = save_zip(file)
+        language = validate_language(request.form.get("language"))
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc), "message": str(exc)}), 400
 
-        # Step 2: Extract ZIP into storage/repos/<repo_id>
+    try:
+        zip_path = save_zip(file)
         repo_id, repo_path = extract_zip(zip_path, REPO_FOLDER)
 
-        # Step 3: Delete temporary ZIP
         if os.path.exists(zip_path):
             os.remove(zip_path)
 
-        return jsonify({
-            "success": True,
-            "message": "Repository uploaded successfully.",
-            "repo_id": repo_id,
-            "repository_path": repo_path,
-            "source": "zip"
-        }), 200
+        analysis = analyze_repository(repo_id, repo_path, language=language)
 
-    except Exception as e:
-        return jsonify({
-            "success": False,
-            "error": str(e)
-        }), 500
+        return (
+            jsonify(
+                {
+                    "success": True,
+                    "message": "Repository uploaded and analyzed successfully.",
+                    "repo_id": repo_id,
+                    "repository_path": repo_path,
+                    "source": "zip",
+                    "language": analysis["language"],
+                    "frameworks": analysis["frameworks"],
+                    "total_code_files": analysis["scan"]["total_code_files"],
+                }
+            ),
+            200,
+        )
+
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc), "message": str(exc)}), 500

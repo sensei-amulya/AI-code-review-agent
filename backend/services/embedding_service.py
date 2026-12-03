@@ -1,58 +1,29 @@
-from sentence_transformers import SentenceTransformer
-print("Loading embedding model...")
+"""Batch embedding generation using SentenceTransformers."""
 
-# Load the model only once when Flask starts
+from sentence_transformers import SentenceTransformer
+
+print("Loading embedding model...")
 model = SentenceTransformer("all-MiniLM-L6-v2", local_files_only=True)
 print("loaded")
 
-def generate_embeddings(chunks):
-    """
-    Generate embeddings for all code chunks.
 
-    Args:
-        chunks (list): List of chunk dictionaries.
+def generate_embeddings(chunks: list[dict], batch_size: int = 32) -> list[dict]:
+    """Generate embeddings for all code chunks using batching."""
+    if not chunks:
+        return []
 
-    Returns:
-        list: Chunks with embeddings attached.
-    """
+    texts = [chunk["content"] for chunk in chunks]
+    vectors = model.encode(texts, batch_size=batch_size, convert_to_numpy=True)
 
-    embedded_chunks = []
-
-    for chunk in chunks:
-
-        embedding = model.encode(
-            chunk["content"],
-            convert_to_numpy=True
-        )
-
-        embedded_chunks.append({
-
-            "file": chunk["file"],
-
-            "namespace": chunk["namespace"],
-
-            "classes": chunk["classes"],
-
-            "chunk_id": chunk["chunk_id"],
-
-            "start_line": chunk["start_line"],
-
-            "end_line": chunk["end_line"],
-
-            "content": chunk["content"],
-
-            "embedding": embedding.tolist()
-        })
+    embedded_chunks: list[dict] = []
+    for chunk, embedding in zip(chunks, vectors):
+        item = dict(chunk)
+        item["embedding"] = embedding.tolist()
+        embedded_chunks.append(item)
 
     return embedded_chunks
-def generate_query_embedding(query):
-    """
-    Generate embedding for a user query.
-    """
 
-    embedding = model.encode(
-        query,
-        convert_to_numpy=True
-    )
 
-    return embedding
+def generate_query_embedding(query: str):
+    """Generate embedding for a user query."""
+    return model.encode(query, convert_to_numpy=True)
