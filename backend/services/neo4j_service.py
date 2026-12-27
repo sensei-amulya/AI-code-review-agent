@@ -29,12 +29,12 @@ def execute_query(query: str, parameters: dict | None = None) -> bool:
         return False
 
 
-def create_repository(repo_id: str, language: str | None = None):
+def create_repository(repo_id: str, language: str | None = None) -> bool:
     query = """
     MERGE (r:Repository {id:$repo_id})
     SET r.language = coalesce($language, r.language)
     """
-    execute_query(query, {"repo_id": repo_id, "language": language})
+    return execute_query(query, {"repo_id": repo_id, "language": language})
 
 
 def create_file(repo_id: str, parsed_file: dict):
@@ -202,28 +202,130 @@ def create_project_dependency(project_name: str, reference: str, repo_id: str = 
 
 
 def store_repository_graph(repo_id: str, parsed_files: list[dict], language: str | None = None):
-    """Store complete multi-language repository graph in Neo4j."""
-    create_repository(repo_id, language=language)
+    """Store complete multi-language repository graph in Neo4j using batch UNWIND."""
+    if not create_repository(repo_id, language=language):
+        return
 
-    for parsed_file in parsed_files:
-        lang = parsed_file.get("language") or language
-        path = parsed_file["path"]
-        create_file(repo_id, parsed_file)
+    files_batch = []
+    modules_batch = []
+    classes_batch = []
+    interfaces_batch = []
+    functions_batch = []
+    methods_batch = []
 
-        if parsed_file.get("namespace"):
-            create_module(repo_id, path, parsed_file["namespace"], language=lang)
+    for pf in parsed_files:
+        lang = pf.get("language") or language
+        path = pf["path"]
+        files_batch.append({"path": path, "name": pf["name"], "namespace": pf.get("namespace"), "language": lang})
+        if pf.get("namespace"):
+            modules_batch.append({"path": path, "module": pf["namespace"], "language": lang})
+        for cls in pf.get("classes", []):
+            classes_batch.append({"path": path, "name": cls, "language": lang})
+        for iface in pf.get("interfaces", []):
+            interfaces_batch.append({"path": path, "name": iface, "language": lang})
+        for fn in pf.get("functions", []):
+            functions_batch.append({"path": path, "name": fn, "language": lang})
+        for method in pf.get("methods", []):
+            methods_batch.append({"path": path, "name": method, "language": lang})
 
-        for cls in parsed_file.get("classes", []):
-            create_class(path, cls, repo_id=repo_id, language=lang)
+    if files_batch:
+        execute_query(
+            """
+            MATCH (r:Repository {id:$repo_id})
+            UNWIND $items AS item
+            MERGE (f:File {repo_id:$repo_id, path:item.path})
+            SET f.name = item.name, f.namespace = item.namespace, f.language = item.language
+            MERGE (r)-[:CONTAINS]->(f)
+            """,
+            {"repo_id": repo_id, "items": files_batch},
+        )
+    if modules_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MATCH (f:File {repo_id:$repo_id, path:item.path})
+            MERGE (m:Module {repo_id:$repo_id, name:item.module})
+            SET m.language = item.language
+            MERGE (f)-[:DEFINES]->(m)
+            """,
+            {"repo_id": repo_id, "items": modules_batch},
+        )
+    if classes_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MATCH (f:File {repo_id:$repo_id, path:item.path})
+            MERGE (c:Class {repo_id:$repo_id, name:item.name})
+            SET c.language = item.language
+            MERGE (f)-[:DEFINES]->(c)
+            """,
+            {"repo_id": repo_id, "items": classes_batch},
+        )
+    if interfaces_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MATCH (f:File {repo_id:$repo_id, path:item.path})
+            MERGE (i:Interface {repo_id:$repo_id, name:item.name})
+            SET i.language = item.language
+            MERGE (f)-[:DEFINES]->(i)
+            """,
+            {"repo_id": repo_id, "items": interfaces_batch},
+        )
+    if functions_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MATCH (f:File {repo_id:$repo_id, path:item.path})
+            MERGE (fn:Function {repo_id:$repo_id, name:item.name})
+            SET fn.language = item.language
+            MERGE (f)-[:DEFINES]->(fn)
+            """,
+            {"repo_id": repo_id, "items": functions_batch},
+        )
+    if methods_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MATCH (f:File {repo_id:$repo_id, path:item.path})
+            MERGE (m:Method {repo_id:$repo_id, name:item.name})
+            SET m.language = item.language
+            MERGE (f)-[:CONTAINS]->(m)
+            """,
+            {"repo_id": repo_id, "items": methods_batch},
+        )
 
-        for interface in parsed_file.get("interfaces", []):
-            create_interface(path, interface, repo_id=repo_id, language=lang)
 
-        for func in parsed_file.get("functions", []):
-            create_function(path, func, repo_id=repo_id, language=lang)
-
-        for method in parsed_file.get("methods", []):
-            create_method(path, method, repo_id=repo_id, language=lang)
+def create_issues_batch(repo_id: str, issues: list[dict]) -> None:
+    """Persist review issues in Neo4j in a single batch query."""
+    if not issues:
+        return
+    items = [
+        {
+            "file": issue.get("file_path") or issue.get("file", ""),
+            "rule": issue.get("rule", ""),
+            "severity": issue.get("severity", ""),
+            "description": issue.get("description", ""),
+            "recommendation": issue.get("recommendation", ""),
+            "owasp": issue.get("owasp_category", ""),
+        }
+        for issue in issues
+    ]
+    execute_query(
+        """
+        UNWIND $items AS item
+        MATCH (f:File {repo_id:$repo_id, path:item.file})
+        CREATE (i:Issue {
+            rule: item.rule,
+            severity: item.severity,
+            description: item.description,
+            recommendation: item.recommendation,
+            owasp: item.owasp
+        })
+        MERGE (f)-[:HAS_ISSUE]->(i)
+        """,
+        {"repo_id": repo_id, "items": items},
+    )
 
 
 def create_issue(
@@ -378,35 +480,88 @@ def get_node_details(node_id: str):
 
 
 def store_dependency_graph(repo_id: str, dependencies: dict):
-    """Store dependency graph in Neo4j."""
+    """Store dependency graph in Neo4j using batch UNWIND."""
     project_name = "MainProject"
-    create_project(repo_id, project_name)
+    if not execute_query(
+        """
+        MATCH (r:Repository {id:$repo_id})
+        MERGE (p:Project {repo_id:$repo_id, name:$project})
+        MERGE (r)-[:CONTAINS]->(p)
+        """,
+        {"repo_id": repo_id, "project": project_name},
+    ):
+        return
 
-    for reference in dependencies.get("project_references", []):
-        create_project_dependency(project_name, reference, repo_id=repo_id)
+    pkgs = [p["name"] for p in dependencies.get("packages", []) if p.get("name")]
+    if pkgs:
+        execute_query(
+            "UNWIND $names AS name MERGE (:Library {name:name})",
+            {"names": pkgs},
+        )
 
-    for package in dependencies.get("packages", []):
-        if package.get("name"):
-            create_library(package["name"], repo_id=repo_id)
-
-    for source in dependencies.get("source_dependencies", []):
-        for library in source.get("imports", []):
-            create_library_dependency(source["path"], library, repo_id=repo_id)
+    imports_batch = [
+        {"file": source["path"], "library": library}
+        for source in dependencies.get("source_dependencies", [])
+        for library in source.get("imports", [])
+    ]
+    if imports_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MATCH (f:File {repo_id:$repo_id, path:item.file})
+            MERGE (l:Library {name:item.library})
+            MERGE (f)-[:IMPORTS]->(l)
+            """,
+            {"repo_id": repo_id, "items": imports_batch},
+        )
 
 
 def store_class_relationships(parsed_files: list[dict], repo_id: str = ""):
-    """Store inheritance, interfaces and dependencies."""
+    """Store inheritance, interfaces and dependencies in batch."""
+    inherits_batch = []
+    implements_batch = []
+    deps_batch = []
+
     for file in parsed_files:
         classes = file.get("classes", [])
         if not classes:
             continue
         current_class = classes[0]
-
         for relation in file.get("relationships", []):
             for parent in relation.get("inherits", []):
-                create_inheritance(relation["class"], parent, repo_id=repo_id)
+                inherits_batch.append({"child": relation["class"], "parent": parent})
             for interface in relation.get("implements", []):
-                create_interface_implementation(relation["class"], interface, repo_id=repo_id)
-
+                implements_batch.append({"cls": relation["class"], "iface": interface})
         for dependency in file.get("object_dependencies", []):
-            create_class_dependency(current_class, dependency, repo_id=repo_id)
+            deps_batch.append({"cls": current_class, "dep": dependency})
+
+    if inherits_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MERGE (c:Class {repo_id:$repo_id, name:item.child})
+            MERGE (p:Class {repo_id:$repo_id, name:item.parent})
+            MERGE (c)-[:EXTENDS]->(p)
+            """,
+            {"repo_id": repo_id, "items": inherits_batch},
+        )
+    if implements_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MERGE (c:Class {repo_id:$repo_id, name:item.cls})
+            MERGE (i:Interface {repo_id:$repo_id, name:item.iface})
+            MERGE (c)-[:IMPLEMENTS]->(i)
+            """,
+            {"repo_id": repo_id, "items": implements_batch},
+        )
+    if deps_batch:
+        execute_query(
+            """
+            UNWIND $items AS item
+            MERGE (c1:Class {repo_id:$repo_id, name:item.cls})
+            MERGE (c2:Class {repo_id:$repo_id, name:item.dep})
+            MERGE (c1)-[:DEPENDS_ON]->(c2)
+            """,
+            {"repo_id": repo_id, "items": deps_batch},
+        )

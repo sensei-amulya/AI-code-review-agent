@@ -89,6 +89,8 @@ def chunk_file(file_data: dict, framework: str | None = None) -> list[dict]:
                     start_line=sub_start,
                     end_line=sub_end,
                     content=full_text,
+                    is_partial=(sub_start > 1 or sub_end < len(lines)),
+                    total_file_lines=len(lines),
                 )
             )
             chunk_id += 1
@@ -114,6 +116,8 @@ def chunk_file(file_data: dict, framework: str | None = None) -> list[dict]:
                     start_line=sub_start,
                     end_line=sub_end,
                     content=sub_text,
+                    is_partial=(sub_start > 1 or sub_end < len(lines)),
+                    total_file_lines=len(lines),
                 )
             )
             chunk_id += 1
@@ -136,18 +140,33 @@ def _split_if_oversized(block_lines: list[str], base_start_line: int) -> list[tu
         return [(base_start_line, base_start_line + len(block_lines) - 1, text)]
 
     results: list[tuple[int, int, str]] = []
-    step = max(1, CHUNK_SIZE - CHUNK_OVERLAP)
-    for offset in range(0, len(block_lines), step):
-        end_offset = min(offset + CHUNK_SIZE, len(block_lines))
-        sub_lines = block_lines[offset:end_offset]
-        sub_text = "\n".join(sub_lines)
-        if len(sub_text) > MAX_CHARS_PER_CHUNK:
+    offset = 0
+    total = len(block_lines)
+
+    while offset < total:
+        end_offset = offset
+        char_count = 0
+        while end_offset < total and (end_offset - offset) < CHUNK_SIZE:
+            line_len = len(block_lines[end_offset]) + (1 if end_offset > offset else 0)
+            if end_offset > offset and char_count + line_len > MAX_CHARS_PER_CHUNK:
+                break
+            char_count += line_len
+            end_offset += 1
+
+        if end_offset == offset:
+            end_offset = offset + 1
+
+        sub_text = "\n".join(block_lines[offset:end_offset])
+        if len(sub_text) > MAX_CHARS_PER_CHUNK and "\n" not in sub_text:
             sub_text = sub_text[:MAX_CHARS_PER_CHUNK]
-        results.append(
-            (base_start_line + offset, base_start_line + end_offset - 1, sub_text)
-        )
-        if end_offset >= len(block_lines):
+
+        results.append((base_start_line + offset, base_start_line + end_offset - 1, sub_text))
+        if end_offset >= total:
             break
+
+        next_offset = max(offset + 1, end_offset - CHUNK_OVERLAP)
+        offset = next_offset
+
     return results
 
 
@@ -181,6 +200,8 @@ def _make_chunk(
     start_line: int,
     end_line: int,
     content: str,
+    is_partial: bool = False,
+    total_file_lines: int | None = None,
 ) -> dict:
     return {
         "file": file_path,
@@ -196,5 +217,7 @@ def _make_chunk(
         "chunk_id": chunk_id,
         "start_line": start_line,
         "end_line": end_line,
+        "is_partial": is_partial,
+        "total_file_lines": total_file_lines,
         "content": content,
     }

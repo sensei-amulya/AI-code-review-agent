@@ -4,16 +4,18 @@ import os
 from config import REPO_FOLDER
 from detectors.language_validator import validate_language
 from security.scanner_runner import _attach_code_snippets, run_static_analysis
+from security.taint_tracer import run_taint_analysis
 from services.chunk_service import chunk_repository
 from services.dependency_parser import parse_dependencies
 from services.embedding_service import generate_embeddings
+from services.export_service import generate_unified_diff
 from services.faiss_service import create_index, load_repo_metadata, save_repo_metadata
-from services.graph_builder import build_local_graph, load_local_graph, save_local_graph
+from services.graph_builder import build_local_graph, save_local_graph
 from services.history_service import save_history
 from services.llm_service import generate_review
 from services.neo4j_service import (
     clear_repository,
-    create_issue,
+    create_issues_batch,
     store_class_relationships,
     store_dependency_graph,
     store_repository_graph,
@@ -21,13 +23,37 @@ from services.neo4j_service import (
 from services.parser_service import parse_repository
 from services.repository_scanner import scan_repository
 from services.retriever_service import retrieve_with_graph_context
+from services.validator_service import validate_ai_findings
 
 
-def analyze_repository(repo_id: str, repo_path: str, language: str) -> dict:
+def analyze_repository(
+    repo_id: str,
+    repo_path: str,
+    language: str,
+    repo_url: str | None = None,
+    commit_sha: str | None = None,
+    changed_files: list[str] | None = None,
+    pr_info: dict | None = None,
+    max_files: int | None = None,
+) -> dict:
     """Run scanning, parsing, dependency detection, static analysis, Neo4j, and FAISS indexing."""
     lang = validate_language(language)
 
     scan = scan_repository(repo_path, language=lang)
+    if changed_files:
+        changed_set = {p.replace("\\", "/") for p in changed_files}
+        filtered_code = [f for f in scan["code_files"] if f["path"] in changed_set]
+        if filtered_code:
+            scan["code_files"] = filtered_code
+            scan["total_code_files"] = len(filtered_code)
+            scan["total_files"] = len(filtered_code) + scan["total_metadata_files"]
+
+    if max_files and scan["total_code_files"] > max_files:
+        raise PermissionError(
+            f"Repository has {scan['total_code_files']} {lang} files, exceeding your plan limit of {max_files} files. "
+            "Upgrade to Pro or Team for larger repositories."
+        )
+
     parsed = parse_repository(repo_path, scan["code_files"], language=lang)
     dependencies = parse_dependencies(
         repo_path=repo_path,
@@ -44,6 +70,15 @@ def analyze_repository(repo_id: str, repo_path: str, language: str) -> dict:
     store_class_relationships(parsed, repo_id=repo_id)
 
     local_graph = build_local_graph(repo_id, parsed, dependencies, lang)
+    taint_findings = run_taint_analysis(parsed, local_graph, lang)
+    if taint_findings:
+        _attach_code_snippets(repo_path, taint_findings)
+        static_analysis["findings"] = taint_findings + static_analysis.get("findings", [])
+        static_analysis["total"] = len(static_analysis["findings"])
+        static_analysis["tools_status"]["taint_tracer"] = {"status": "ok", "count": len(taint_findings)}
+        local_graph = build_local_graph(
+            repo_id, parsed, dependencies, lang, issues=static_analysis["findings"]
+        )
     save_local_graph(repo_id, local_graph)
 
     chunks = chunk_repository(parsed, frameworks=dependencies.get("frameworks"))
@@ -53,6 +88,9 @@ def analyze_repository(repo_id: str, repo_path: str, language: str) -> dict:
     repo_meta = {
         "repo_id": repo_id,
         "language": lang,
+        "repo_url": repo_url,
+        "commit_sha": commit_sha,
+        "pr_info": pr_info,
         "frameworks": dependencies.get("frameworks", []),
         "dependencies": {
             "packages": dependencies.get("packages", []),
@@ -81,7 +119,12 @@ def analyze_repository(repo_id: str, repo_path: str, language: str) -> dict:
     }
 
 
-def review_repository(repo_id: str, query: str, language: str | None = None) -> dict:
+def review_repository(
+    repo_id: str,
+    query: str,
+    language: str | None = None,
+    user_id: str | None = None,
+) -> dict:
     """Execute RAG retrieval + LLM review + combine with confirmed static analysis findings."""
     repo_meta = load_repo_metadata(repo_id) or {}
     lang = validate_language(language or repo_meta.get("language") or "python")
@@ -90,11 +133,17 @@ def review_repository(repo_id: str, query: str, language: str | None = None) -> 
     static_findings = static_analysis.get("findings", [])
     _attach_code_snippets(os.path.join(REPO_FOLDER, repo_id), static_findings)
 
+    priority_files = {
+        f.get("file_path") or f.get("file")
+        for f in static_findings
+        if f.get("file_path") or f.get("file")
+    }
     rag_result = retrieve_with_graph_context(
         repo_id=repo_id,
         query=query,
         top_k=6,
         language=lang,
+        priority_files=priority_files or None,
     )
     retrieved_chunks = rag_result["chunks"]
     cross_file_relationships = rag_result["cross_file_relationships"]
@@ -109,7 +158,21 @@ def review_repository(repo_id: str, query: str, language: str | None = None) -> 
         cross_file_relationships=cross_file_relationships,
     )
 
-    combined_issues = list(ai_review.get("issues", [])) + list(static_findings)
+    validated_ai_issues = validate_ai_findings(
+        os.path.join(REPO_FOLDER, repo_id),
+        ai_review.get("issues", []),
+    )
+    for item in static_findings:
+        item.setdefault("verification_status", "verified")
+
+    combined_issues = list(validated_ai_issues) + list(static_findings)
+    for item in combined_issues:
+        if item.get("suggested_fix") and item.get("code") and not item.get("patch"):
+            item["patch"] = generate_unified_diff(
+                item.get("file_path") or item.get("file") or "file",
+                item.get("code", ""),
+                item["suggested_fix"],
+            )
     severity_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
     combined_issues.sort(
         key=lambda item: (
@@ -125,17 +188,8 @@ def review_repository(repo_id: str, query: str, language: str | None = None) -> 
             sev_key = "medium"
         summary[sev_key] += 1
 
-    # Persist issues to Neo4j
-    for issue in combined_issues:
-        create_issue(
-            file_path=issue.get("file_path") or issue.get("file", ""),
-            rule=issue.get("rule", ""),
-            severity=issue.get("severity", ""),
-            description=issue.get("description", ""),
-            recommendation=issue.get("recommendation", ""),
-            owasp=issue.get("owasp_category", ""),
-            repo_id=repo_id,
-        )
+    # Persist issues to Neo4j in batch
+    create_issues_batch(repo_id, combined_issues)
 
     scan_summary = repo_meta.get("scan_summary", {})
     report = {
@@ -145,6 +199,7 @@ def review_repository(repo_id: str, query: str, language: str | None = None) -> 
         ),
         "language": lang,
         "frameworks": frameworks,
+        "pr_info": repo_meta.get("pr_info"),
         "project_structure": scan_summary,
         "overall_quality": ai_review.get("overall_quality", ""),
         "summary": summary,
@@ -157,6 +212,7 @@ def review_repository(repo_id: str, query: str, language: str | None = None) -> 
         "static_tools_status": static_analysis.get("tools_status", {}),
         "recommendations": ai_review.get("recommendations", []),
         "llm_error": ai_review.get("llm_error"),
+        "usage": ai_review.get("usage"),
     }
 
     result = {
@@ -169,6 +225,7 @@ def review_repository(repo_id: str, query: str, language: str | None = None) -> 
         repo_path="",
         query=query,
         review=result,
+        user_id=user_id,
     )
 
     return result

@@ -1,9 +1,11 @@
 """Comprehensive multi-language test suite for AI Code Review Agent."""
 
 import os
+import stat
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -18,13 +20,16 @@ from parsers.javascript_parser import JavaScriptParser
 from parsers.python_parser import PythonParser
 from parsers.typescript_parser import TypeScriptParser
 from security.scanner_runner import run_static_analysis
+from services.cache_service import find_cached_repository
 from services.chunk_service import chunk_repository
-from services.embedding_service import generate_embeddings
-from services.faiss_service import create_index, load_index
+from services.faiss_service import load_index
 from services.file_service import read_file
+from services.history_service import delete_history, get_history
+from services.job_service import create_job, get_job, update_job
 from services.repository_scanner import scan_repository
 from services.retriever_service import retrieve_chunks, retrieve_with_graph_context
 from services.review_service import analyze_repository, review_repository
+from services.zip_service import extract_zip
 
 
 class MultiLanguageTests(unittest.TestCase):
@@ -355,6 +360,341 @@ class MultiLanguageTests(unittest.TestCase):
             rules_found = {f["rule"] for f in static["findings"]}
             self.assertIn("JS-INJ-001", rules_found)
             self.assertIn("JS-XSS-001", rules_found)
+
+    def test_health_404_and_zip_slip_protection(self):
+        health_res = self.client.get("/health")
+        self.assertEqual(health_res.status_code, 200)
+        body = health_res.get_json()
+        self.assertEqual(body["status"], "ok")
+        self.assertIn("llm_configured", body)
+
+        not_found_res = self.client.get("/nonexistent-endpoint")
+        self.assertEqual(not_found_res.status_code, 404)
+        self.assertFalse(not_found_res.get_json()["success"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = os.path.join(tmp, "evil.zip")
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../../outside.txt", "malicious")
+            with self.assertRaises(ValueError):
+                extract_zip(bad_zip, os.path.join(tmp, "repos"))
+
+    def test_metrics_headers_jobs_and_sarif_markdown_export(self):
+        res = self.client.get("/metrics")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("X-Request-ID", res.headers)
+        self.assertEqual(res.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(res.headers.get("X-Frame-Options"), "DENY")
+        self.assertIn("uptime_seconds", res.get_json())
+
+        job = create_job("clone", {"language": "python"})
+        update_job(job["job_id"], status="completed", progress=100)
+        fetched = get_job(job["job_id"])
+        self.assertEqual(fetched["status"], "completed")
+
+        job_res = self.client.get(f"/jobs/{job['job_id']}")
+        self.assertEqual(job_res.status_code, 200)
+        self.assertEqual(job_res.get_json()["job"]["progress"], 100)
+
+        missing_job = self.client.get("/jobs/nonexistent-job-id")
+        self.assertEqual(missing_job.status_code, 404)
+
+        sample_report = {
+            "language": "python",
+            "frameworks": ["FastAPI"],
+            "overview": "Test overview",
+            "overall_quality": "Needs fixes",
+            "summary": {"critical": 0, "high": 1, "medium": 0, "low": 0, "informational": 0},
+            "issues": [
+                {
+                    "title": "Command Injection",
+                    "rule": "B602",
+                    "file_path": "app.py",
+                    "line_number": 12,
+                    "severity": "High",
+                    "description": "Unsafe shell=True",
+                    "recommendation": "Use argument list.",
+                    "source": "static_analysis",
+                }
+            ],
+        }
+        sarif_res = self.client.post("/review/export", json={"review": sample_report, "format": "sarif"})
+        self.assertEqual(sarif_res.status_code, 200)
+        sarif_data = sarif_res.get_json()
+        self.assertEqual(sarif_data["version"], "2.1.0")
+        self.assertEqual(len(sarif_data["runs"][0]["results"]), 1)
+
+        md_res = self.client.post("/review/export", json={"review": sample_report, "format": "markdown"})
+        self.assertEqual(md_res.status_code, 200)
+        self.assertIn("# AI Code Review Report", md_res.get_data(as_text=True))
+
+    def test_commit_sha_cache_and_history_pagination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "app.py"), "w") as f:
+                f.write("def hello():\n    return 'world'\n")
+
+            repo_id = "test-cache-sha-repo"
+            repo_url = "https://github.com/octocat/hello-cache"
+            sha = "abc123def456"
+            analyze_repository(repo_id, tmp, language="python", repo_url=repo_url, commit_sha=sha)
+
+            cached = find_cached_repository(repo_url + ".git", "python", sha)
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached["repo_id"], repo_id)
+
+            # Different language or SHA must miss cache
+            self.assertIsNone(find_cached_repository(repo_url, "javascript", sha))
+            self.assertIsNone(find_cached_repository(repo_url, "python", "different-sha"))
+
+        hist_res = self.client.get("/history?limit=1&offset=0")
+        self.assertEqual(hist_res.status_code, 200)
+        hist_data = hist_res.get_json()
+        self.assertIn("total", hist_data)
+        self.assertLessEqual(len(hist_data["history"]), 1)
+
+    def test_path_traversal_and_zip_symlink_protections(self):
+        self.assertIsNone(get_history("../../etc/passwd"))
+        self.assertFalse(delete_history("../app"))
+
+        bad_repo_res = self.client.get("/repository/..%2F..%2Fetc/files")
+        self.assertEqual(bad_repo_res.status_code, 404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            symlink_zip = os.path.join(tmp, "symlink.zip")
+            with zipfile.ZipFile(symlink_zip, "w") as zf:
+                info = zipfile.ZipInfo("link.py")
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(info, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                extract_zip(symlink_zip, os.path.join(tmp, "repos"))
+
+
+class BugsniffFeaturesTest(unittest.TestCase):
+    def test_validate_ai_findings_filters_and_classifies(self):
+        from services.validator_service import validate_ai_findings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_py = os.path.join(tmp, "app.py")
+            with open(app_py, "w", encoding="utf-8") as fh:
+                fh.write('def login(user):\n    return cursor.execute("SELECT * FROM users WHERE name = %s", (user,))\n')
+            raw_py = os.path.join(tmp, "raw.py")
+            with open(raw_py, "w", encoding="utf-8") as fh:
+                fh.write("def danger(cmd):\n    return eval(cmd)\n")
+
+            findings = [
+                {"file_path": "ghost.py", "line_number": 10, "title": "Fake"},
+                {"file_path": "app.py", "line_number": 2, "title": "SQLi"},
+                {"file_path": "raw.py", "line_number": 999, "title": "Eval"},
+            ]
+            validated = validate_ai_findings(tmp, findings)
+            self.assertEqual(len(validated), 2)
+            by_file = {item["file_path"]: item for item in validated}
+            self.assertEqual(by_file["app.py"]["verification_status"], "potential")
+            self.assertEqual(by_file["raw.py"]["verification_status"], "verified")
+            self.assertEqual(by_file["raw.py"]["line_number"], 2)
+            self.assertIn("eval(cmd)", by_file["raw.py"]["code"])
+
+    def test_run_taint_analysis_cross_file(self):
+        from security.taint_tracer import run_taint_analysis
+
+        parsed_files = [
+            {
+                "path": "routes.py",
+                "content": "def handle():\n    q = request.args.get('id')\n    run_query(q)\n",
+                "functions": [{"name": "handle", "start_line": 1, "end_line": 3, "calls": ["run_query"]}],
+            },
+            {
+                "path": "db.py",
+                "content": "def run_query(q):\n    cursor.execute('SELECT * FROM t WHERE id=' + q)\n",
+                "functions": [{"name": "run_query", "start_line": 1, "end_line": 2, "calls": []}],
+            },
+        ]
+        graph = {
+            "nodes": [
+                {"id": "func:routes.py:handle:1", "type": "Function", "properties": {"name": "handle", "path": "routes.py"}},
+                {"id": "func:db.py:run_query:1", "type": "Function", "properties": {"name": "run_query", "file": "db.py"}},
+            ],
+            "links": [
+                {"source": "func:routes.py:handle:1", "target": "func:db.py:run_query:1", "label": "CALLS"},
+            ],
+        }
+        findings = run_taint_analysis(parsed_files, graph, "python")
+        rules = {item.get("rule") for item in findings}
+        self.assertIn("TAINT-002", rules)
+
+    def test_generate_unified_diff(self):
+        from services.export_service import generate_unified_diff
+
+        patch = generate_unified_diff(
+            "src/app.py",
+            "x = eval(user_input)\n",
+            "x = ast.literal_eval(user_input)\n",
+        )
+        self.assertIn("--- a/src/app.py", patch)
+        self.assertIn("+++ b/src/app.py", patch)
+        self.assertIn("@@", patch)
+
+    def test_parse_github_pr_url_and_clone_pr_mode(self):
+        from unittest.mock import patch
+        from services.pr_service import parse_github_pr_url
+
+        parsed = parse_github_pr_url("https://github.com/octocat/hello-world/pull/42")
+        self.assertEqual(parsed, {"owner": "octocat", "repo": "hello-world", "pr_number": 42})
+        self.assertIsNone(parse_github_pr_url("https://github.com/octocat/hello-world"))
+
+        client = app.test_client()
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = os.path.join(tmp, "changed.py")
+            with open(sample, "w", encoding="utf-8") as fh:
+                fh.write("def ok():\n    return 1\n")
+
+            pr_meta = {
+                "pr_number": 42,
+                "title": "Fix bug",
+                "head_ref": "fix-bug",
+                "clone_url": "https://github.com/octocat/hello-world.git",
+                "changed_files": ["changed.py"],
+            }
+            clone_res = {
+                "success": True,
+                "repo_id": "pr-repo-1",
+                "repository_path": tmp,
+                "commit_sha": "abc123",
+            }
+            with patch("routes.github_routes.fetch_pr_metadata", return_value=pr_meta), patch(
+                "routes.github_routes.clone_repository", return_value=clone_res
+            ), patch(
+                "routes.github_routes.analyze_repository",
+                return_value={
+                    "repo_id": "pr-repo-1",
+                    "language": "python",
+                    "frameworks": [],
+                    "scan": {"total_code_files": 1},
+                    "chunks": [{}],
+                    "pr_info": pr_meta,
+                },
+            ) as mock_analyze:
+                res = client.post(
+                    "/clone",
+                    json={
+                        "repo_url": "https://github.com/octocat/hello-world/pull/42",
+                        "language": "python",
+                        "async": False,
+                    },
+                )
+                self.assertEqual(res.status_code, 200)
+                data = res.get_json()
+                self.assertTrue(data["success"])
+                self.assertEqual(data["pr_info"]["pr_number"], 42)
+                self.assertEqual(mock_analyze.call_args.kwargs.get("changed_files"), ["changed.py"])
+
+    def test_validator_drops_chunk_artifact_false_positives(self):
+        from services.validator_service import validate_ai_findings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_py = os.path.join(tmp, "clean.py")
+            with open(clean_py, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json\n\n"
+                    "def helper(x):\n"
+                    "    return json.dumps(x)\n\n"
+                    "def caller():\n"
+                    "    return helper({'ok': True})\n"
+                )
+            findings = [
+                {"file_path": "clean.py", "line_number": 3, "title": "Syntax error: unclosed function block"},
+                {"file_path": "clean.py", "line_number": 1, "title": "Unused import 'json'"},
+                {"file_path": "clean.py", "line_number": 7, "title": "Undefined function `helper`"},
+                {"file_path": "clean.py", "line_number": 4, "title": "Consider validating payload size"},
+            ]
+            validated = validate_ai_findings(tmp, findings)
+            self.assertEqual(len(validated), 1)
+            self.assertEqual(validated[0]["title"], "Consider validating payload size")
+
+    def test_hybrid_rag_reranking_and_diversity(self):
+        from services.retriever_service import _hybrid_rerank
+
+        candidates = [
+            {"file_path": "big.py", "chunk_id": 1, "chunk_type": "module", "content": "x = 1"},
+            {"file_path": "big.py", "chunk_id": 2, "chunk_type": "module", "content": "y = 2"},
+            {"file_path": "big.py", "chunk_id": 3, "chunk_type": "module", "content": "z = 3"},
+            {
+                "file_path": "auth.py",
+                "chunk_id": 1,
+                "chunk_type": "function",
+                "function_name": "verify_jwt_token",
+                "content": "def verify_jwt_token(token): return decode(token)",
+            },
+        ]
+        ranked = _hybrid_rerank(candidates, query="verify_jwt_token", top_k=3)
+        self.assertEqual(ranked[0]["file_path"], "auth.py")
+        big_count = sum(1 for c in ranked if c["file_path"] == "big.py")
+        self.assertLessEqual(big_count, 2)
+
+    def test_auth_api_keys_quota_and_billing_upgrade(self):
+        from unittest.mock import patch
+        import uuid
+        from services.auth_service import record_usage_event
+
+        client = app.test_client()
+        email = f"founder_{uuid.uuid4().hex[:8]}@bugsniff.dev"
+        reg = client.post("/auth/register", json={"email": email, "password": "strongpassword1", "name": "Founder"})
+        self.assertEqual(reg.status_code, 201)
+        reg_data = reg.get_json()
+        token = reg_data["token"]
+        user_id = reg_data["user"]["id"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Create & list API key
+        key_res = client.post("/auth/api-keys", json={"name": "CI Key"}, headers=headers)
+        self.assertEqual(key_res.status_code, 201)
+        raw_key = key_res.get_json()["api_key"]["api_key"]
+        self.assertTrue(raw_key.startswith("bs_live_"))
+
+        # Verify X-API-Key authenticates /auth/me
+        me_res = client.get("/auth/me", headers={"X-API-Key": raw_key})
+        self.assertEqual(me_res.status_code, 200)
+        self.assertEqual(me_res.get_json()["user"]["email"], email)
+
+        # Exhaust free plan quota (5 reviews/month)
+        for idx in range(5):
+            record_usage_event(user_id=user_id, event_type="review", repo_id=f"r{idx}", total_tokens=100)
+
+        blocked = client.post("/review", json={"repo_id": "any-repo"}, headers=headers)
+        self.assertEqual(blocked.status_code, 402)
+
+        # Upgrade to Pro (sandbox mode) -> quota increases to 100
+        up_res = client.post("/billing/checkout", json={"plan": "pro"}, headers=headers)
+        self.assertEqual(up_res.status_code, 200)
+        self.assertEqual(up_res.get_json()["user"]["plan"], "pro")
+
+        with patch(
+            "routes.review.review_repository",
+            return_value={"review": {"summary": {}, "issues": [], "usage": {"total_tokens": 42, "model": "test"}}},
+        ):
+            allowed = client.post("/review", json={"repo_id": "any-repo"}, headers=headers)
+            self.assertEqual(allowed.status_code, 200)
+
+    def test_max_files_plan_limit_and_history_isolation(self):
+        from services.history_service import delete_history, get_all_history, save_history
+        from services.review_service import analyze_repository
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a.py", "b.py"):
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                    fh.write("def fn():\n    return 1\n")
+            with self.assertRaises(PermissionError):
+                analyze_repository("max-files-test", tmp, "python", max_files=1)
+
+        hid_a = save_history("r-a", "", "q1", {"review": {}}, user_id="user-a")
+        hid_b = save_history("r-b", "", "q2", {"review": {}}, user_id="user-b")
+        try:
+            items_a = [h["history_id"] for h in get_all_history(user_id="user-a")]
+            self.assertIn(hid_a, items_a)
+            self.assertNotIn(hid_b, items_a)
+        finally:
+            delete_history(hid_a)
+            delete_history(hid_b)
 
 
 if __name__ == "__main__":

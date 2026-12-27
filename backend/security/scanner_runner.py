@@ -1,7 +1,5 @@
 """Unified static analysis and security scanner runner with deduplication."""
 
-import os
-
 from security.js_ts_scanner import run_eslint, run_npm_audit
 from security.pattern_scanner import run_pattern_security_checks
 from security.python_scanner import run_bandit, run_pip_audit, run_ruff

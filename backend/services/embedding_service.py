@@ -16,7 +16,7 @@ def generate_embeddings(chunks: list[dict], batch_size: int = 32) -> list[dict]:
     vectors = model.encode(texts, batch_size=batch_size, convert_to_numpy=True)
 
     embedded_chunks: list[dict] = []
-    for chunk, embedding in zip(chunks, vectors):
+    for chunk, embedding in zip(chunks, vectors, strict=True):
         item = dict(chunk)
         item["embedding"] = embedding.tolist()
         embedded_chunks.append(item)

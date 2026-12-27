@@ -1,10 +1,65 @@
-"""Language-aware Graph-Augmented RAG chunk retrieval with token-budget enforcement."""
+"""Language-aware Hybrid Graph-Augmented RAG chunk retrieval with reranking and token-budget enforcement."""
+
+import re
 
 from services.embedding_service import generate_query_embedding
 from services.faiss_service import load_index, search
 from services.graph_builder import get_cross_file_context
 
 MAX_CONTEXT_CHARS = 12000
+MAX_CHUNKS_PER_FILE = 2
+_TOKEN_RE = re.compile(r"[A-Za-z_]\w{1,}")
+
+
+def _hybrid_rerank(
+    candidates: list[dict],
+    query: str,
+    top_k: int,
+    priority_files: set[str] | None = None,
+) -> list[dict]:
+    """Rerank FAISS dense candidates using lexical identifier overlap, symbol priority, and file diversity."""
+    if not candidates:
+        return []
+
+    query_tokens = {tok.lower() for tok in _TOKEN_RE.findall(query or "") if len(tok) > 2}
+    total = max(1, len(candidates))
+    scored: list[tuple[float, dict]] = []
+
+    for idx, chunk in enumerate(candidates):
+        dense_score = (total - idx) / total
+        fpath = str(chunk.get("file_path") or chunk.get("file") or "")
+        haystack = " ".join(
+            [
+                fpath,
+                str(chunk.get("function_name") or ""),
+                str(chunk.get("class_name") or ""),
+                str(chunk.get("content") or "")[:1200],
+            ]
+        ).lower()
+        lexical_hits = sum(1 for tok in query_tokens if tok in haystack) if query_tokens else 0
+        lexical_score = min(1.0, lexical_hits / max(1, len(query_tokens))) if query_tokens else 0.0
+        symbol_boost = 1.0 if chunk.get("chunk_type") in {"function", "method", "class"} else 0.35
+        finding_boost = 0.20 if (priority_files and fpath in priority_files) else 0.0
+
+        combined = 0.50 * dense_score + 0.40 * lexical_score + 0.10 * symbol_boost + finding_boost
+        scored.append((combined, chunk))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+
+    # MMR-style file diversity: cap primary chunks per file first, then backfill if needed
+    selected: list[dict] = []
+    overflow: list[dict] = []
+    per_file_counts: dict[str, int] = {}
+
+    for _, chunk in scored:
+        fpath = chunk.get("file_path") or chunk.get("file") or "unknown"
+        if per_file_counts.get(fpath, 0) < MAX_CHUNKS_PER_FILE:
+            selected.append(chunk)
+            per_file_counts[fpath] = per_file_counts.get(fpath, 0) + 1
+        else:
+            overflow.append(chunk)
+
+    return (selected + overflow)[:top_k]
 
 
 def retrieve_with_graph_context(
@@ -12,20 +67,22 @@ def retrieve_with_graph_context(
     query: str,
     top_k: int = 6,
     language: str | None = None,
+    priority_files: set[str] | None = None,
 ) -> dict:
-    """Retrieve FAISS chunks and expand with 1-hop cross-file Knowledge Graph context."""
+    """Retrieve FAISS chunks, hybrid-rerank them, and expand with 1-hop cross-file Knowledge Graph context."""
     index, metadata = load_index(repo_id)
     if index is None or not metadata:
         return {"chunks": [], "cross_file_relationships": [], "related_files": []}
 
     query_embedding = generate_query_embedding(query)
-    candidates = search(
+    raw_candidates = search(
         index=index,
         metadata=metadata,
         query_embedding=query_embedding,
-        k=top_k,
+        k=max(top_k * 2, 12),
         language=language,
     )
+    candidates = _hybrid_rerank(raw_candidates, query=query, top_k=top_k, priority_files=priority_files)
 
     primary_files = list({c.get("file_path") or c.get("file") for c in candidates if c.get("file_path") or c.get("file")})
     graph_ctx = get_cross_file_context(repo_id, primary_files)

@@ -4,6 +4,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 
 from dotenv import load_dotenv
 from groq import Groq
@@ -15,7 +17,8 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 _api_key = os.getenv("GROQ_API_KEY")
-client = Groq(api_key=_api_key) if _api_key else None
+client = Groq(api_key=_api_key, timeout=30.0) if _api_key else None
+_THREAD_USAGE = threading.local()
 
 _DEFAULT_MODEL_CANDIDATES = [
     "openai/gpt-oss-120b",
@@ -41,26 +44,40 @@ def _extract_json_payload(raw_text: str) -> dict:
 
 
 def _call_groq_with_fallback(prompt: str) -> str:
-    """Try configured GROQ_MODEL or fallback candidates until an available model succeeds."""
+    """Try configured GROQ_MODEL or fallback candidates with bounded retry backoff."""
     env_model = os.getenv("GROQ_MODEL")
     candidates = [env_model] + _DEFAULT_MODEL_CANDIDATES if env_model else list(_DEFAULT_MODEL_CANDIDATES)
     last_exc = None
 
     for model_name in candidates:
-        try:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0,
-            )
-            return response.choices[0].message.content or ""
-        except Exception as exc:
-            last_exc = exc
-            err_str = str(exc).lower()
-            if "model_not_found" in err_str or "does not exist" in err_str or "404" in err_str:
-                logger.warning("Groq model %s unavailable, trying next candidate.", model_name)
-                continue
-            raise
+        for attempt in range(3):
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0,
+                )
+                usage_obj = getattr(response, "usage", None)
+                _THREAD_USAGE.last = {
+                    "model": model_name,
+                    "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
+                    "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
+                    "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
+                }
+                return response.choices[0].message.content or ""
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc).lower()
+                if "model_not_found" in err_str or "does not exist" in err_str or "404" in err_str:
+                    logger.warning("Groq model %s unavailable, trying next candidate.", model_name)
+                    break
+                is_transient = any(tok in err_str for tok in ("429", "rate limit", "timeout", "502", "503", "504"))
+                if is_transient and attempt < 2:
+                    delay = 0.5 * (2 ** attempt)
+                    logger.warning("Transient Groq error (%s); retrying in %.1fs...", exc, delay)
+                    time.sleep(delay)
+                    continue
+                raise
 
     raise last_exc or RuntimeError("No available Groq model found.")
 
@@ -112,13 +129,19 @@ def generate_review(
     )
     graph_preview = "\n".join(f"- {rel}" for rel in (cross_file_relationships or [])[:20])
 
-    chunks_context = "\n\n".join(
-        f"--- Chunk #{c.get('chunk_id')} | File: {c.get('file_path') or c.get('file')} "
-        f"| Type: {c.get('chunk_type', 'block')} | Symbol: {c.get('function_name') or c.get('class_name') or 'module'} "
-        f"| Lines: {c.get('start_line')}-{c.get('end_line')}"
-        f"{' | Graph-Expanded Cross-File Context' if c.get('graph_expanded') else ''} ---\n{c.get('content', '')}"
-        for c in retrieved_chunks
-    )
+    def _format_chunk(c: dict) -> str:
+        partial_tag = ""
+        if c.get("is_partial"):
+            total_lines = c.get("total_file_lines")
+            partial_tag = f" of {total_lines} (Partial Excerpt)" if total_lines else " (Partial Excerpt)"
+        graph_tag = " | Graph-Expanded Cross-File Context" if c.get("graph_expanded") else ""
+        return (
+            f"--- Chunk #{c.get('chunk_id')} | File: {c.get('file_path') or c.get('file')} "
+            f"| Type: {c.get('chunk_type', 'block')} | Symbol: {c.get('function_name') or c.get('class_name') or 'module'} "
+            f"| Lines: {c.get('start_line')}-{c.get('end_line')}{partial_tag}{graph_tag} ---\n{c.get('content', '')}"
+        )
+
+    chunks_context = "\n\n".join(_format_chunk(c) for c in retrieved_chunks)
 
     prompt = f"""You are a Senior Software Security & Code Quality Engineer reviewing a {language.upper()} repository.
 
@@ -159,9 +182,11 @@ Return ONLY valid JSON (no markdown fences) with this exact structure:
 Rules:
 - Only cite file paths and line numbers actually present in the provided chunks.
 - Do not fabricate issues or line numbers.
+- Each chunk may be a partial excerpt of a larger file (marked Partial Excerpt). Do NOT report missing imports, undefined/undeclared symbols, unused imports, unclosed braces/parentheses, truncated/incomplete code, or missing return/cleanup blocks that may be resolved outside the shown lines.
 - Severity must be one of: Critical, High, Medium, Low, Informational.
 """
 
+    _THREAD_USAGE.last = None
     try:
         raw_text = _call_groq_with_fallback(prompt)
         parsed = _extract_json_payload(raw_text)
@@ -218,4 +243,5 @@ Rules:
         "issues": normalized_issues,
         "recommendations": parsed.get("recommendations", []),
         "overall_quality": parsed.get("overall_quality", ""),
+        "usage": getattr(_THREAD_USAGE, "last", None) or {"model": "", "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }

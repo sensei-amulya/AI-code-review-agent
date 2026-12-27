@@ -1,10 +1,9 @@
 """Base analyzer interface for language-specific repository analysis."""
 
-from abc import ABC
 from services.file_service import read_file
 
 
-class BaseAnalyzer(ABC):
+class BaseAnalyzer:
     """Common interface for all language analyzers."""
 
     language: str = ""

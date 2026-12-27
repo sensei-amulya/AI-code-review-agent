@@ -1,13 +1,19 @@
 """FAISS vector store management with language and structural metadata."""
 
+from collections import OrderedDict
 import json
 import os
+import threading
 import faiss
 import numpy as np
 
 from config import INDEX_FOLDER
 
 os.makedirs(INDEX_FOLDER, exist_ok=True)
+
+_INDEX_CACHE: OrderedDict[str, tuple[float, object, list[dict]]] = OrderedDict()
+_INDEX_CACHE_LOCK = threading.Lock()
+_MAX_INDEX_CACHE = 16
 
 
 def create_index(embedded_chunks: list[dict], repo_id: str) -> dict | None:
@@ -63,16 +69,29 @@ def load_repo_metadata(repo_id: str) -> dict | None:
 
 
 def load_index(repo_id: str):
-    """Load FAISS index and chunk metadata for a repository."""
+    """Load FAISS index and chunk metadata for a repository with bounded LRU caching."""
     index_path = os.path.join(INDEX_FOLDER, f"{repo_id}.index")
     metadata_path = os.path.join(INDEX_FOLDER, f"{repo_id}.json")
 
     if not os.path.exists(index_path) or not os.path.exists(metadata_path):
         return None, []
 
+    mtime = os.path.getmtime(index_path)
+    with _INDEX_CACHE_LOCK:
+        cached = _INDEX_CACHE.get(repo_id)
+        if cached and cached[0] == mtime:
+            _INDEX_CACHE.move_to_end(repo_id)
+            return cached[1], cached[2]
+
     index = faiss.read_index(index_path)
     with open(metadata_path, "r", encoding="utf-8") as f:
         metadata = json.load(f)
+
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE[repo_id] = (mtime, index, metadata)
+        _INDEX_CACHE.move_to_end(repo_id)
+        while len(_INDEX_CACHE) > _MAX_INDEX_CACHE:
+            _INDEX_CACHE.popitem(last=False)
 
     return index, metadata
 
@@ -89,7 +108,7 @@ def search(index, metadata: list[dict], query_embedding, k: int = 6, language: s
     )
 
     results: list[dict] = []
-    for distance, idx in zip(distances[0], indices[0]):
+    for distance, idx in zip(distances[0], indices[0], strict=True):
         if idx == -1 or idx >= len(metadata):
             continue
 

@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { API_URL } from "../api/report";
+import { getAuthHeaders, useAuth } from "../context/useAuth";
+import { Badge, SeverityBadge } from "../components/ui/Badge";
+import { Button } from "../components/ui/Button";
+import { Card } from "../components/ui/Card";
+import { EmptyState } from "../components/ui/EmptyState";
+import { IconDownload, IconGraph, IconShield } from "../components/ui/Icons";
+import { SkeletonBlock } from "../components/ui/Skeleton";
 
 const DEFAULT_QUERY = "Generate a complete code review and security report.";
 
@@ -27,137 +34,91 @@ const SOURCE_TABS = [
   { id: "static_analysis", label: "Static Tools" },
 ];
 
-function getSeverityBadgeClass(severity) {
-  const level = String(severity || "").toLowerCase();
-  if (level === "critical") {
-    return "border-slate-900 bg-slate-900 text-white";
+function matchesSourceFilter(issue, filter) {
+  if (filter === "all") return true;
+  if (filter === "security") {
+    return issue.category === "security" || Boolean(issue.owasp_category);
   }
-  if (level === "high") {
-    return "border-slate-300 bg-slate-200 text-slate-900";
-  }
-  if (level === "medium") {
-    return "border-slate-200 bg-slate-100 text-slate-700";
-  }
-  return "border-slate-200 bg-white text-slate-500";
+  return issue.source === filter;
 }
 
 function getRepoDisplayName(report, repoId) {
-  const storedName =
-    repoId && repoId === localStorage.getItem("repo_id")
-      ? localStorage.getItem("repo_name")
-      : "";
-  if (storedName) return storedName;
-
-  const repoPath = report?.project_structure?.repository;
-  if (typeof repoPath === "string" && repoPath.trim()) {
-    const parts = repoPath.replace(/\\/g, "/").split("/").filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
-  }
-
-  return repoId ? `repo-${repoId.slice(0, 8)}` : "";
-}
-
-function matchesSourceFilter(issue, filterId) {
-  if (!issue || typeof issue !== "object") return false;
-  if (filterId === "all") return true;
-  if (filterId === "security") {
-    return issue.category === "security" || Boolean(issue.owasp_category);
-  }
-  return issue.source === filterId;
+  const fromReport = report?.project_structure?.repository || report?.repository_name;
+  const fromStorage = localStorage.getItem("repo_name");
+  if (fromReport && fromReport !== repoId) return fromReport;
+  if (fromStorage && fromStorage !== repoId) return fromStorage;
+  return repoId ? `${repoId.slice(0, 8)}...` : null;
 }
 
 function Report() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { refreshSession } = useAuth();
 
   const preloadedReview = location.state?.preloadedReview || null;
-  const repoId = location.state?.repoId || localStorage.getItem("repo_id") || "";
-  const language = location.state?.language || localStorage.getItem("language") || "";
+  const routeRepoId = location.state?.repoId || null;
+  const repoId = routeRepoId || localStorage.getItem("repo_id");
+  const language = location.state?.language || localStorage.getItem("language");
 
   const [report, setReport] = useState(() => preloadedReview);
-  const [isPreloaded, setIsPreloaded] = useState(() => Boolean(preloadedReview));
-  const [prevPreloadedReview, setPrevPreloadedReview] = useState(preloadedReview);
-  const [loading, setLoading] = useState(() => Boolean(!preloadedReview && repoId));
+  const [loading, setLoading] = useState(() => !preloadedReview && Boolean(repoId));
   const [error, setError] = useState(null);
-  const [activeQuery, setActiveQuery] = useState(DEFAULT_QUERY);
+  const [isPreloaded, setIsPreloaded] = useState(() => Boolean(preloadedReview));
   const [modalTitle, setModalTitle] = useState("");
   const [modalContent, setModalContent] = useState("");
+  const [modalPatch, setModalPatch] = useState("");
+  const [modalFile, setModalFile] = useState("");
+  const [copiedPatch, setCopiedPatch] = useState(false);
   const [sourceFilter, setSourceFilter] = useState("all");
+  const [focusFile, setFocusFile] = useState(() => location.state?.highlightFile || "");
+  const [focusRule, setFocusRule] = useState(() => location.state?.highlightRule || "");
+  const [activeQuery, setActiveQuery] = useState(DEFAULT_QUERY);
   const [customQuery, setCustomQuery] = useState("");
-
-  if (preloadedReview !== prevPreloadedReview) {
-    setPrevPreloadedReview(preloadedReview);
-    setIsPreloaded(Boolean(preloadedReview));
-    if (preloadedReview) {
-      setReport(preloadedReview);
-      setError(null);
-      setLoading(false);
-    }
-  }
 
   const runReviewRequest = useCallback(
     async (queryText) => {
       if (!repoId) return null;
-
-      const body = {
-        repo_id: repoId,
-        query: queryText || DEFAULT_QUERY,
-      };
-      if (typeof language === "string" && language.trim()) {
-        body.language = language.trim();
-      }
-
       const response = await fetch(`${API_URL}/review`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({
+          repo_id: repoId,
+          language: language || undefined,
+          query: queryText || DEFAULT_QUERY,
+        }),
       });
-
-      const data = await response.json().catch(() => null);
-
-      if (!response.ok || data?.success === false) {
-        throw new Error(
-          data?.message || data?.error || `Failed to generate code review (HTTP ${response.status}).`
-        );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.success === false) {
+        const err = new Error(data.message || data.error || `Request failed (${response.status})`);
+        err.status = response.status;
+        throw err;
       }
-
-      if (!data?.review) {
-        throw new Error("The server returned an empty review payload.");
-      }
-
-      return data.review;
+      refreshSession();
+      return data.review || null;
     },
-    [repoId, language]
+    [language, refreshSession, repoId]
   );
 
-  const fetchReport = useCallback(
-    async (queryText) => {
-      const nextQuery = (queryText || DEFAULT_QUERY).trim();
-      setIsPreloaded(false);
-      setActiveQuery(nextQuery);
-      setLoading(true);
-      setError(null);
-
-      try {
-        const review = await runReviewRequest(nextQuery);
-        if (review) {
-          setReport(review);
-        }
-      } catch (err) {
-        setError(err?.message || "Unable to complete code review.");
-      } finally {
-        setLoading(false);
+  const fetchReport = async (queryText) => {
+    const nextQuery = queryText || DEFAULT_QUERY;
+    setActiveQuery(nextQuery);
+    setLoading(true);
+    setError(null);
+    try {
+      const review = await runReviewRequest(nextQuery);
+      if (review) {
+        setReport(review);
+        setIsPreloaded(false);
       }
-    },
-    [runReviewRequest]
-  );
+    } catch (err) {
+      setError(err?.message || "Unable to complete code review.");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (preloadedReview || !repoId) {
-      return;
-    }
+    if (preloadedReview || !repoId) return;
 
     let cancelled = false;
     (async () => {
@@ -169,13 +130,9 @@ function Report() {
           setError(null);
         }
       } catch (err) {
-        if (!cancelled) {
-          setError(err?.message || "Unable to complete code review.");
-        }
+        if (!cancelled) setError(err?.message || "Unable to complete code review.");
       } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        if (!cancelled) setLoading(false);
       }
     })();
 
@@ -196,14 +153,43 @@ function Report() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [modalContent]);
 
-  const openModal = (title, content) => {
+  const openModal = (title, content, patch = "", filePath = "") => {
     setModalTitle(title);
     setModalContent(content);
+    setModalPatch(patch || "");
+    setModalFile(filePath || "");
+    setCopiedPatch(false);
   };
 
   const closeModal = () => {
     setModalTitle("");
     setModalContent("");
+    setModalPatch("");
+    setModalFile("");
+    setCopiedPatch(false);
+  };
+
+  const handleCopyPatch = async () => {
+    if (!modalPatch) return;
+    try {
+      await navigator.clipboard.writeText(modalPatch);
+      setCopiedPatch(true);
+      setTimeout(() => setCopiedPatch(false), 1800);
+    } catch {
+      setCopiedPatch(false);
+    }
+  };
+
+  const handleDownloadPatch = () => {
+    if (!modalPatch) return;
+    const baseName = (modalFile || "fix").split("/").pop().replace(/[^a-zA-Z0-9._-]/g, "_");
+    const blob = new Blob([modalPatch], { type: "text/x-diff" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${baseName}.patch`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const exportJson = () => {
@@ -217,16 +203,38 @@ function Report() {
     URL.revokeObjectURL(url);
   };
 
+  const exportFormatted = async (fmt, ext) => {
+    if (!report) return;
+    try {
+      const response = await fetch(`${API_URL}/review/export`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ review: report, format: fmt }),
+      });
+      if (!response.ok) return;
+      const text = await response.text();
+      const blob = new Blob([text], { type: response.headers.get("Content-Type") || "text/plain" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `code-review-${report.language || "report"}.${ext}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("Export failed:", err);
+    }
+  };
+
   const renderLongText = (text, title) => {
     if (!text) return "-";
-    if (text.length <= 100) return text;
+    if (text.length <= 96) return text;
     return (
       <>
-        {text.substring(0, 100)}...
+        {text.substring(0, 96)}...
         <button
           type="button"
           onClick={() => openModal(title, text)}
-          className="ml-1.5 cursor-pointer text-xs font-medium text-slate-900 underline decoration-slate-300 underline-offset-2 hover:decoration-slate-600"
+          className="ml-1.5 text-[11px] font-medium text-[var(--accent-primary)] underline underline-offset-2 cursor-pointer"
         >
           Read more
         </button>
@@ -236,17 +244,26 @@ function Report() {
 
   if (loading && !report) {
     return (
-      <div className="min-h-[calc(100vh-49px)] bg-slate-50 px-4 py-4 sm:px-6">
-        <div className="mx-auto flex min-h-[60vh] max-w-7xl items-center justify-center">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-6 text-center shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-            <div className="mx-auto mb-3 h-5 w-5 animate-spin rounded-full border-2 border-slate-200 border-t-slate-900" />
-            <p className="text-sm font-medium text-slate-900">
-              Analyzing repository and generating report...
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Running static checks and graph-augmented AI review.
-            </p>
+      <div className="min-h-[calc(100vh-53px)] bg-[var(--bg-canvas)] px-4 py-6 sm:px-6">
+        <div className="mx-auto max-w-7xl space-y-4">
+          <div className="flex items-center justify-between">
+            <SkeletonBlock className="h-6 w-48" />
+            <SkeletonBlock className="h-8 w-56" />
           </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+            {[1, 2, 3, 4, 5].map((i) => (
+              <Card key={i} className="p-4">
+                <SkeletonBlock className="h-3 w-16" />
+                <SkeletonBlock className="mt-2 h-6 w-10" />
+              </Card>
+            ))}
+          </div>
+          <Card className="p-5 space-y-3">
+            <SkeletonBlock className="h-4 w-40" />
+            <SkeletonBlock className="h-10 w-full" />
+            <SkeletonBlock className="h-10 w-full" />
+            <SkeletonBlock className="h-10 w-full" />
+          </Card>
         </div>
       </div>
     );
@@ -254,59 +271,44 @@ function Report() {
 
   if (error && !report) {
     return (
-      <div className="min-h-[calc(100vh-49px)] bg-slate-50 px-4 py-4 sm:px-6">
-        <div className="mx-auto flex min-h-[60vh] max-w-7xl items-center justify-center">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-6 text-center shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-            <h1 className="text-sm font-semibold text-slate-900">Unable to load code review</h1>
-            <p className="mt-1.5 text-xs text-slate-500">{error}</p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+      <div className="min-h-[calc(100vh-53px)] bg-[var(--bg-canvas)] px-4 py-12 sm:px-6">
+        <EmptyState
+          icon={<IconShield className="h-5 w-5" />}
+          title="Unable to generate report"
+          description={error}
+          actions={
+            <>
               {repoId && (
-                <button
-                  type="button"
-                  onClick={() => fetchReport(activeQuery)}
-                  className="cursor-pointer rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-slate-800"
-                >
-                  Retry
-                </button>
+                <Button onClick={() => fetchReport(activeQuery)}>Retry</Button>
               )}
-              <Link
-                to="/upload"
-                className="rounded-md border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
-              >
-                Upload Repository
+              <Link to="/upload">
+                <Button variant="secondary">Upload Repository</Button>
               </Link>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       </div>
     );
   }
 
   if (!report) {
     return (
-      <div className="min-h-[calc(100vh-49px)] bg-slate-50 px-4 py-4 sm:px-6">
-        <div className="mx-auto flex min-h-[60vh] max-w-7xl items-center justify-center">
-          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-6 text-center shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-            <h1 className="text-sm font-semibold text-slate-900">No repository selected</h1>
-            <p className="mt-1.5 text-xs text-slate-500">
-              Upload or clone a repository first, or open a saved review from History.
-            </p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              <Link
-                to="/upload"
-                className="rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-slate-800"
-              >
-                Upload Repository
+      <div className="min-h-[calc(100vh-53px)] bg-[var(--bg-canvas)] px-4 py-12 sm:px-6">
+        <EmptyState
+          icon={<IconShield className="h-5 w-5" />}
+          title="No repository selected"
+          description="Upload or clone a repository first, or open a saved review from History."
+          actions={
+            <>
+              <Link to="/upload">
+                <Button>Upload Repository</Button>
               </Link>
-              <Link
-                to="/history"
-                className="rounded-md border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
-              >
-                View History
+              <Link to="/history">
+                <Button variant="secondary">View History</Button>
               </Link>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       </div>
     );
   }
@@ -322,119 +324,131 @@ function Report() {
       ? Object.entries(report.static_tools_status)
       : [];
   const summary = report.summary || {};
-  const filteredIssues = issues.filter((issue) => matchesSourceFilter(issue, sourceFilter));
+  const filteredIssues = issues.filter((issue) => {
+    if (!matchesSourceFilter(issue, sourceFilter)) return false;
+    const issueFile = issue.file_path || issue.file || "";
+    const issueRule = issue.rule || issue.title || "";
+    if (focusFile && issueFile !== focusFile && !issueFile.endsWith(focusFile)) return false;
+    if (focusRule && !issueRule.toLowerCase().includes(focusRule.toLowerCase())) return false;
+    return true;
+  });
   const repoDisplayName = getRepoDisplayName(report, repoId);
   const totalCodeFiles = report.project_structure?.total_code_files;
 
   const summaryStats = [
-    { label: "Critical", val: summary.critical ?? 0 },
-    { label: "High", val: summary.high ?? 0 },
-    { label: "Medium", val: summary.medium ?? 0 },
-    { label: "Low", val: summary.low ?? 0 },
-    { label: "Informational", val: summary.informational ?? 0 },
+    { label: "Critical", val: summary.critical ?? 0, dot: "bg-[#991B1B]" },
+    { label: "High", val: summary.high ?? 0, dot: "bg-[#9A3412]" },
+    { label: "Medium", val: summary.medium ?? 0, dot: "bg-[#854D0E]" },
+    { label: "Low", val: summary.low ?? 0, dot: "bg-[#145343]" },
+    { label: "Informational", val: summary.informational ?? 0, dot: "bg-[#7A7770]" },
   ];
 
   return (
-    <div className="min-h-[calc(100vh-49px)] bg-slate-50 px-4 py-4 sm:px-6">
-      <div className="mx-auto max-w-7xl space-y-3">
-        {/* Header & Quick Actions */}
+    <div className="min-h-[calc(100vh-53px)] bg-[var(--bg-canvas)] px-4 py-5 sm:px-6">
+      <div className="mx-auto max-w-7xl space-y-4">
+        {/* Header & Exports */}
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-base font-semibold tracking-tight text-slate-900">
+              <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
                 Code Review Report
               </h1>
               {repoDisplayName && (
-                <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-600">
-                  {repoDisplayName}
-                </span>
+                <Badge className="font-mono">{repoDisplayName}</Badge>
+              )}
+              {report.language && (
+                <Badge tone="accent" className="uppercase">
+                  {report.language}
+                </Badge>
+              )}
+              {report.pr_info?.pr_number && (
+                <Badge tone="accent" className="font-mono">
+                  PR #{report.pr_info.pr_number} · {report.pr_info.head_branch}
+                </Badge>
               )}
               {typeof totalCodeFiles === "number" && (
-                <span className="text-xs text-slate-500 tabular-nums">
-                  {totalCodeFiles} code {totalCodeFiles === 1 ? "file" : "files"}
+                <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                  {totalCodeFiles} {totalCodeFiles === 1 ? "file" : "files"}
                 </span>
               )}
             </div>
             {report.overview && (
-              <p className="mt-0.5 text-xs text-slate-500">{report.overview}</p>
+              <p className="mt-1 text-xs text-[var(--text-secondary)]">{report.overview}</p>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {report.language && (
-              <span className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 uppercase">
-                {report.language}
-              </span>
-            )}
             {frameworks.map((fw, idx) => (
-              <span
-                key={`${fw}-${idx}`}
-                className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-600"
-              >
-                {fw}
-              </span>
+              <Badge key={`${fw}-${idx}`}>{fw}</Badge>
             ))}
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => navigate("/graph", { state: repoId ? { repoId } : undefined })}
-              className="cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
             >
-              View Graph
-            </button>
-            <button
-              type="button"
-              onClick={exportJson}
-              className="cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+              <IconGraph className="h-3.5 w-3.5" />
+              Graph
+            </Button>
+            <Button variant="secondary" size="sm" onClick={exportJson}>
+              <IconDownload />
+              JSON
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => exportFormatted("sarif", "sarif.json")}
             >
-              Export JSON
-            </button>
+              SARIF
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => exportFormatted("markdown", "md")}
+            >
+              MD
+            </Button>
           </div>
         </div>
 
-        {/* Inline Error Banner (when re-query fails with existing report) */}
         {error && (
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs text-slate-700"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--sev-critical-border)] bg-[var(--sev-critical-bg)] px-3.5 py-2.5 text-xs text-[var(--sev-critical-text)]"
           >
             <span>{error}</span>
-            {repoId && (
-              <button
-                type="button"
-                onClick={() => fetchReport(activeQuery)}
-                disabled={loading}
-                className="cursor-pointer rounded border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-900 transition-colors duration-150 hover:bg-slate-100 disabled:opacity-50"
-              >
-                Retry
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {error.toLowerCase().includes("quota") || error.toLowerCase().includes("sign in") || error.toLowerCase().includes("authentication") ? (
+                <Link to="/pricing">
+                  <Button size="sm" variant="secondary">
+                    Plans / Sign In
+                  </Button>
+                </Link>
+              ) : null}
+              {repoId && (
+                <Button size="sm" variant="secondary" onClick={() => fetchReport(activeQuery)}>
+                  Retry
+                </Button>
+              )}
+            </div>
           </div>
         )}
 
-        {/* Subtle LLM Fallback Notice */}
-        {report.llm_error && (
-          <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-600">
-            <span className="font-medium text-slate-800">AI review notice: </span>
-            <span>{String(report.llm_error)}</span>
-          </div>
-        )}
-
-        {/* Interactive Focus Query Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        {/* Focus Query Bar */}
+        <Card className="flex flex-wrap items-center justify-between gap-2.5 p-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {REVIEW_PRESETS.map((preset) => {
-              const isSelected = activeQuery === preset.query && !isPreloaded;
+              const isSelected = !isPreloaded && activeQuery === preset.query;
               return (
                 <button
                   key={preset.label}
                   type="button"
                   disabled={loading || !repoId}
                   onClick={() => fetchReport(preset.query)}
-                  className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     isSelected
-                      ? "border-slate-300 bg-slate-100 text-slate-900"
-                      : "border-transparent bg-slate-50 text-slate-600 hover:border-slate-200 hover:bg-slate-100 hover:text-slate-900"
-                  }`}
+                      ? "bg-[var(--accent-primary)] text-white"
+                      : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  } disabled:opacity-50`}
                 >
                   {preset.label}
                 </button>
@@ -445,11 +459,9 @@ function Report() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (customQuery.trim() && repoId && !loading) {
-                fetchReport(customQuery.trim());
-              }
+              if (customQuery.trim() && repoId) fetchReport(customQuery.trim());
             }}
-            className="flex min-w-[220px] max-w-md flex-1 items-center gap-1.5"
+            className="flex min-w-[220px] flex-1 items-center gap-1.5 sm:max-w-md"
           >
             <input
               type="text"
@@ -457,267 +469,287 @@ function Report() {
               onChange={(e) => setCustomQuery(e.target.value)}
               disabled={loading || !repoId}
               placeholder="Ask a specific review question..."
-              className="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none disabled:bg-slate-50"
+              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
-            <button
-              type="submit"
-              disabled={loading || !repoId || !customQuery.trim()}
-              className="cursor-pointer rounded-md bg-slate-900 px-3 py-1 text-xs font-medium text-white transition-colors duration-150 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-            >
+            <Button type="submit" size="sm" disabled={loading || !repoId || !customQuery.trim()}>
               {loading ? "Running..." : "Run"}
-            </button>
+            </Button>
           </form>
-        </div>
+        </Card>
 
-        {/* Overall Quality & Cross-File Context */}
+        {report.llm_error && (
+          <Card className="px-4 py-2.5 text-xs text-[var(--text-secondary)]">
+            <span className="font-semibold text-[var(--text-primary)]">AI review notice: </span>
+            {report.llm_error}. Showing confirmed static analysis findings.
+          </Card>
+        )}
+
         {(report.overall_quality ||
           crossFile.relationships?.length > 0 ||
-          crossFile.related_files?.length > 0 ||
-          staticToolEntries.length > 0) && (
-          <div className="space-y-2 rounded-lg border border-slate-200 bg-white px-4 py-3 text-xs text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          crossFile.related_files?.length > 0) && (
+          <Card className="px-4 py-3 text-xs leading-relaxed text-[var(--text-secondary)]">
             {report.overall_quality && (
-              <div>
-                <span className="font-medium text-slate-900">Summary: </span>
-                <span>{report.overall_quality}</span>
-              </div>
+              <span>
+                <span className="font-semibold text-[var(--text-primary)]">Assessment: </span>
+                {report.overall_quality}
+              </span>
             )}
-
             {(crossFile.relationships?.length > 0 || crossFile.related_files?.length > 0) && (
-              <div className="text-slate-500">
-                Graph-Augmented RAG inspected{" "}
-                <span className="font-medium text-slate-700 tabular-nums">
-                  {crossFile.relationships?.length || 0}
-                </span>{" "}
-                cross-file relationships
+              <span className={report.overall_quality ? "ml-2 text-[var(--text-muted)]" : ""}>
+                · Graph-Augmented RAG inspected {crossFile.relationships?.length || 0} cross-file
+                relationships
                 {crossFile.related_files?.length > 0
                   ? ` across ${crossFile.related_files.join(", ")}`
                   : ""}
                 .
-              </div>
+              </span>
             )}
-
-            {staticToolEntries.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <span className="text-[11px] font-medium text-slate-500">Analyzers:</span>
-                {staticToolEntries.map(([toolName, info]) => {
-                  const statusLabel =
-                    info && typeof info === "object" ? info.status || "unknown" : String(info);
-                  return (
-                    <span
-                      key={toolName}
-                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-600"
-                    >
-                      {toolName}: {statusLabel}
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          </Card>
         )}
 
-        {/* Minimal Neutral Severity Summary Strip */}
+        {/* Severity KPI Strip */}
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
           {summaryStats.map((stat) => (
-            <div
-              key={stat.label}
-              className="rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
-            >
-              <div className="text-[11px] font-medium text-slate-500">{stat.label}</div>
-              <div className="mt-0.5 text-xl font-semibold text-slate-900 tabular-nums">
+            <Card key={stat.label} className="px-4 py-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                <span className={`h-2 w-2 rounded-full ${stat.dot}`} />
+                <span>{stat.label}</span>
+              </div>
+              <div className="mt-1 font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
                 {stat.val}
               </div>
-            </div>
+            </Card>
           ))}
         </div>
 
         {/* Findings Table */}
-        <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        <Card className="p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               {SOURCE_TABS.map((tab) => {
-                const count = issues.filter((issue) => matchesSourceFilter(issue, tab.id)).length;
                 const active = sourceFilter === tab.id;
+                const count = issues.filter((item) => matchesSourceFilter(item, tab.id)).length;
                 return (
                   <button
                     key={tab.id}
                     type="button"
                     onClick={() => setSourceFilter(tab.id)}
-                    className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors duration-150 ${
+                    className={`cursor-pointer rounded-md px-3 py-1 text-xs font-medium transition-colors ${
                       active
-                        ? "border-slate-900 bg-slate-900 text-white"
-                        : "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:text-slate-900"
+                        ? "bg-[var(--accent-primary)] text-white"
+                        : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <span>{tab.label}</span>
-                    <span
-                      className={`ml-1.5 tabular-nums ${
-                        active ? "text-slate-300" : "text-slate-400"
-                      }`}
-                    >
-                      {count}
-                    </span>
+                    {tab.label} ({count})
                   </button>
                 );
               })}
             </div>
 
-            {loading && (
-              <span className="text-xs text-slate-500">Refreshing review findings...</span>
+            {staticToolEntries.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {staticToolEntries.map(([tool, info]) => (
+                  <Badge key={tool}>
+                    {tool}: {info?.status === "ok" ? `${info.count ?? 0}` : info?.status || "ok"}
+                  </Badge>
+                ))}
+              </div>
             )}
           </div>
+
+          {(focusFile || focusRule) && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs">
+              <span className="text-[var(--text-secondary)]">
+                Focused from Knowledge Graph:{" "}
+                <span className="font-mono text-[var(--text-primary)]">
+                  {[focusFile, focusRule].filter(Boolean).join(" · ")}
+                </span>
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setFocusFile("");
+                  setFocusRule("");
+                }}
+              >
+                Show all findings
+              </Button>
+            </div>
+          )}
 
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
-                  <th className="px-3 py-2 text-left font-medium">File</th>
-                  <th className="px-3 py-2 text-left font-medium">Line</th>
-                  <th className="px-3 py-2 text-left font-medium">Source</th>
-                  <th className="px-3 py-2 text-left font-medium">Rule / Title</th>
-                  <th className="px-3 py-2 text-left font-medium">Category</th>
-                  <th className="px-3 py-2 text-left font-medium">Severity</th>
-                  <th className="px-3 py-2 text-left font-medium">Description</th>
-                  <th className="px-3 py-2 text-left font-medium">Recommendation</th>
-                  <th className="px-3 py-2 text-left font-medium">Code</th>
+                <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                  <th className="px-3 py-2.5 text-left font-medium">File</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Line</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Source</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Rule / Title</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Category</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Severity</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Description</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Recommendation</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Code</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredIssues.map((issue, index) => {
-                  const fileLabel = issue.file_path || issue.file || "-";
-                  const lineLabel = issue.line_number || issue.start_line || "-";
-                  const severityLabel = issue.severity || "Informational";
-
-                  return (
-                    <tr
-                      key={`${fileLabel}-${lineLabel}-${issue.title || issue.rule || "issue"}-${index}`}
-                      className="border-b border-slate-100 transition-colors hover:bg-slate-50/80"
-                    >
-                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-800">
-                        {fileLabel}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-slate-600 tabular-nums">
-                        {lineLabel}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5">
-                        <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700">
-                          {issue.source === "static_analysis" ? "Static" : "AI"}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5 font-medium text-slate-900">
-                        {issue.title || issue.rule || "Issue"}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-slate-600">
-                        {issue.owasp_category || issue.category || "-"}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5">
-                        <span
-                          className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${getSeverityBadgeClass(
-                            severityLabel
-                          )}`}
-                        >
-                          {severityLabel}
-                        </span>
-                      </td>
-                      <td className="max-w-xs px-3 py-2.5 text-slate-600">
-                        {renderLongText(issue.description, "Issue Description")}
-                      </td>
-                      <td className="max-w-xs px-3 py-2.5 text-slate-600">
-                        {renderLongText(issue.recommendation, "Recommendation")}
-                      </td>
-                      <td className="px-3 py-2.5">
+                {filteredIssues.map((issue, index) => (
+                  <tr
+                    key={`${issue.file_path || issue.file || "unknown"}-${issue.line_number || issue.start_line || 0}-${issue.rule || index}-${index}`}
+                    className="border-b border-[var(--border-subtle)]/70 transition-colors hover:bg-[var(--bg-canvas)]"
+                  >
+                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                      {(issue.file_path || issue.file) ? (
                         <button
                           type="button"
                           onClick={() =>
-                            openModal(
-                              `${fileLabel} (Line ${lineLabel})`,
-                              [
-                                issue.code || "",
-                                issue.suggested_fix
-                                  ? `\n// Suggested Fix:\n${issue.suggested_fix}`
-                                  : "",
-                              ]
-                                .filter(Boolean)
-                                .join("\n") || "No code snippet available."
-                            )
+                            navigate("/graph", {
+                              state: { repoId, focusFile: issue.file_path || issue.file },
+                            })
                           }
-                          className="cursor-pointer whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 py-1 text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+                          title="Inspect file in Knowledge Graph"
+                          className="cursor-pointer text-left font-mono text-[11px] text-[var(--accent-primary)] hover:underline underline-offset-2"
                         >
-                          View Code
+                          {issue.file_path || issue.file}
                         </button>
-                      </td>
-                    </tr>
-                  );
-                })}
+                      ) : (
+                        <span className="text-[var(--text-primary)]">-</span>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      {issue.line_number || issue.start_line || "-"}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Badge>{issue.source === "static_analysis" ? "Static" : "AI"}</Badge>
+                        {issue.verification_status === "verified" && (
+                          <Badge tone="accent">Verified</Badge>
+                        )}
+                        {issue.verification_status === "potential" && (
+                          <Badge>Potential</Badge>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">
+                      {issue.title || issue.rule || "-"}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2.5 text-[var(--text-secondary)]">
+                      {issue.owasp_category || issue.category || "-"}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2.5">
+                      <SeverityBadge severity={issue.severity} />
+                    </td>
+                    <td className="max-w-xs px-3 py-2.5 text-[var(--text-secondary)]">
+                      {renderLongText(issue.description, "Issue Description")}
+                    </td>
+                    <td className="max-w-xs px-3 py-2.5 text-[var(--text-secondary)]">
+                      {renderLongText(issue.recommendation, "Recommendation")}
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          openModal(
+                            `${issue.file_path || issue.file || "File"} (Line ${issue.line_number || issue.start_line || "-"})`,
+                            [
+                              issue.code || "",
+                              issue.suggested_fix ? `\n// Suggested Fix:\n${issue.suggested_fix}` : "",
+                            ]
+                              .filter(Boolean)
+                              .join("\n") || "No code snippet available.",
+                            issue.patch || "",
+                            issue.file_path || issue.file || "fix"
+                          )
+                        }
+                      >
+                        View
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
 
           {filteredIssues.length === 0 && (
-            <div className="py-8 text-center text-xs text-slate-500">
+            <div className="py-10 text-center text-xs text-[var(--text-muted)]">
               No findings match this filter.
             </div>
           )}
-        </div>
+        </Card>
 
-        {/* Recommendations Panel */}
         {recommendations.length > 0 && (
-          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-            <h2 className="text-xs font-semibold tracking-tight text-slate-900">
-              Recommendations
+          <Card className="p-4">
+            <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Key Recommendations
             </h2>
-            <ul className="mt-2 space-y-1.5 text-xs text-slate-700">
+            <ul className="list-disc space-y-1 pl-4 text-xs text-[var(--text-secondary)]">
               {recommendations.map((rec, idx) => (
-                <li key={idx} className="flex items-start gap-2">
-                  <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-slate-400" />
-                  <span>{rec}</span>
-                </li>
+                <li key={idx}>{rec}</li>
               ))}
             </ul>
-          </div>
+          </Card>
         )}
       </div>
 
-      {/* Detail / Code Modal */}
+      {/* Modal */}
       {modalContent && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="report-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
           onClick={(e) => {
             if (e.target === e.currentTarget) closeModal();
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 p-4 backdrop-blur-[1px]"
         >
-          <div className="max-h-[80vh] w-full max-w-2xl overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg">
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
-              <h2 id="report-modal-title" className="text-sm font-semibold text-slate-900">
+          <Card className="w-full max-w-2xl max-h-[82vh] overflow-hidden shadow-[var(--shadow-modal)]">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+              <h2 id="report-modal-title" className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
                 {modalTitle}
               </h2>
               <button
                 type="button"
-                onClick={closeModal}
                 aria-label="Close modal"
-                className="cursor-pointer rounded px-1.5 py-0.5 text-base leading-none text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                onClick={closeModal}
+                className="rounded px-1.5 py-0.5 text-base text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 ×
               </button>
             </div>
-            <div className="max-h-[60vh] overflow-y-auto p-4">
-              <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-900">
+            <div className="max-h-[62vh] space-y-3 overflow-y-auto p-4">
+              <pre className="overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 font-mono text-xs text-[var(--text-primary)]">
                 {modalContent}
               </pre>
+              {modalPatch && (
+                <div>
+                  <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Auto-Fix Unified Diff (.patch)
+                  </div>
+                  <pre className="overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 font-mono text-xs text-[var(--accent-primary)]">
+                    {modalPatch}
+                  </pre>
+                </div>
+              )}
             </div>
-            <div className="flex justify-end border-t border-slate-200 px-4 py-3">
-              <button
-                type="button"
-                onClick={closeModal}
-                className="cursor-pointer rounded-md bg-slate-900 px-4 py-1.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-slate-800"
-              >
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-4 py-3">
+              {modalPatch && (
+                <>
+                  <Button size="sm" variant="secondary" onClick={handleCopyPatch}>
+                    {copiedPatch ? "Copied" : "Copy Patch"}
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={handleDownloadPatch}>
+                    Download .patch
+                  </Button>
+                </>
+              )}
+              <Button size="sm" onClick={closeModal}>
                 Close
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         </div>
       )}
     </div>
