@@ -29,6 +29,7 @@ from routes.repository import repository_bp
 from routes.review import review_bp
 from routes.upload import upload_bp
 from services.auth_service import resolve_request_user
+from services.llm_service import get_configured_providers
 from services.neo4j_service import driver
 
 logging.basicConfig(
@@ -112,12 +113,14 @@ def health():
     except Exception:
         neo4j_ok = False
 
+    providers = get_configured_providers()
     return (
         jsonify(
             {
                 "status": "ok",
                 "neo4j_connected": neo4j_ok,
-                "llm_configured": bool(os.getenv("GROQ_API_KEY")),
+                "llm_configured": bool(providers),
+                "llm_providers": providers,
                 "auth_required": AUTH_REQUIRED,
                 "stripe_configured": bool(STRIPE_SECRET_KEY),
             }

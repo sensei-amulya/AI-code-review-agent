@@ -6,7 +6,7 @@ from services.embedding_service import generate_query_embedding
 from services.faiss_service import load_index, search
 from services.graph_builder import get_cross_file_context
 
-MAX_CONTEXT_CHARS = 12000
+MAX_CONTEXT_CHARS = 8000
 MAX_CHUNKS_PER_FILE = 2
 _TOKEN_RE = re.compile(r"[A-Za-z_]\w{1,}")
 

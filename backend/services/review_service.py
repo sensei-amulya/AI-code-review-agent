@@ -1,6 +1,8 @@
 """Unified multi-language code review orchestration pipeline."""
 
+from copy import deepcopy
 import os
+import threading
 from config import REPO_FOLDER
 from detectors.language_validator import validate_language
 from security.scanner_runner import _attach_code_snippets, run_static_analysis
@@ -25,6 +27,18 @@ from services.repository_scanner import scan_repository
 from services.retriever_service import retrieve_with_graph_context
 from services.validator_service import validate_ai_findings
 
+_REVIEW_CACHE_LOCK = threading.Lock()
+_REVIEW_CACHE: dict[tuple[str, str, str], dict] = {}
+_MAX_REVIEW_CACHE = 64
+
+
+def invalidate_review_cache(repo_id: str) -> None:
+    """Clear cached review responses when a repository is re-indexed."""
+    with _REVIEW_CACHE_LOCK:
+        stale = [k for k in _REVIEW_CACHE if k[0] == repo_id]
+        for k in stale:
+            _REVIEW_CACHE.pop(k, None)
+
 
 def analyze_repository(
     repo_id: str,
@@ -37,6 +51,7 @@ def analyze_repository(
     max_files: int | None = None,
 ) -> dict:
     """Run scanning, parsing, dependency detection, static analysis, Neo4j, and FAISS indexing."""
+    invalidate_review_cache(repo_id)
     lang = validate_language(language)
 
     scan = scan_repository(repo_path, language=lang)
@@ -128,6 +143,12 @@ def review_repository(
     """Execute RAG retrieval + LLM review + combine with confirmed static analysis findings."""
     repo_meta = load_repo_metadata(repo_id) or {}
     lang = validate_language(language or repo_meta.get("language") or "python")
+    cache_key = (repo_id, lang, (query or "").strip().lower())
+    with _REVIEW_CACHE_LOCK:
+        cached_res = _REVIEW_CACHE.get(cache_key)
+    if cached_res is not None:
+        return deepcopy(cached_res)
+
     frameworks = repo_meta.get("frameworks", [])
     static_analysis = repo_meta.get("static_analysis", {"findings": [], "tools_status": {}})
     static_findings = static_analysis.get("findings", [])
@@ -141,7 +162,7 @@ def review_repository(
     rag_result = retrieve_with_graph_context(
         repo_id=repo_id,
         query=query,
-        top_k=6,
+        top_k=5,
         language=lang,
         priority_files=priority_files or None,
     )
@@ -219,6 +240,12 @@ def review_repository(
         "review": report,
         "retrieved_chunks": retrieved_chunks,
     }
+
+    if not report.get("llm_error"):
+        with _REVIEW_CACHE_LOCK:
+            if len(_REVIEW_CACHE) >= _MAX_REVIEW_CACHE:
+                _REVIEW_CACHE.pop(next(iter(_REVIEW_CACHE)), None)
+            _REVIEW_CACHE[cache_key] = deepcopy(result)
 
     save_history(
         repo_id=repo_id,

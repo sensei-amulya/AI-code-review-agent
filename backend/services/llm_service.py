@@ -9,6 +9,7 @@ import time
 
 from dotenv import load_dotenv
 from groq import Groq
+import httpx
 
 from rules.rule_service import load_custom_rules
 from security.base_scanner import normalize_severity
@@ -17,15 +18,19 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 _api_key = os.getenv("GROQ_API_KEY")
-client = Groq(api_key=_api_key, timeout=30.0) if _api_key else None
+client = Groq(api_key=_api_key, timeout=25.0) if _api_key else None
 _THREAD_USAGE = threading.local()
 
 _DEFAULT_MODEL_CANDIDATES = [
-    "openai/gpt-oss-120b",
-    "qwen/qwen3.8-27b",
-    "openai/gpt-oss-20b",
     "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+    "openai/gpt-oss-120b",
 ]
+_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+_DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+_DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct"
+_LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "2048"))
 
 
 def _extract_json_payload(raw_text: str) -> dict:
@@ -44,7 +49,9 @@ def _extract_json_payload(raw_text: str) -> dict:
 
 
 def _call_groq_with_fallback(prompt: str) -> str:
-    """Try configured GROQ_MODEL or fallback candidates with bounded retry backoff."""
+    """Try configured GROQ_MODEL or fast fallback candidates with JSON mode and bounded retries."""
+    if client is None:
+        raise RuntimeError("GROQ_API_KEY not configured")
     env_model = os.getenv("GROQ_MODEL")
     candidates = [env_model] + _DEFAULT_MODEL_CANDIDATES if env_model else list(_DEFAULT_MODEL_CANDIDATES)
     last_exc = None
@@ -52,13 +59,25 @@ def _call_groq_with_fallback(prompt: str) -> str:
     for model_name in candidates:
         for attempt in range(3):
             try:
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0,
-                )
+                kwargs = {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0,
+                    "max_tokens": _LLM_MAX_TOKENS,
+                    "response_format": {"type": "json_object"},
+                }
+                try:
+                    response = client.chat.completions.create(**kwargs)
+                except Exception as fmt_exc:
+                    if "response_format" in str(fmt_exc).lower():
+                        kwargs.pop("response_format", None)
+                        response = client.chat.completions.create(**kwargs)
+                    else:
+                        raise
+
                 usage_obj = getattr(response, "usage", None)
                 _THREAD_USAGE.last = {
+                    "provider": "groq",
                     "model": model_name,
                     "prompt_tokens": int(getattr(usage_obj, "prompt_tokens", 0) or 0),
                     "completion_tokens": int(getattr(usage_obj, "completion_tokens", 0) or 0),
@@ -82,6 +101,117 @@ def _call_groq_with_fallback(prompt: str) -> str:
     raise last_exc or RuntimeError("No available Groq model found.")
 
 
+def _call_gemini(prompt: str) -> str:
+    """Call Google Gemini via google-genai with JSON response mode."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY not configured")
+    from google import genai
+    from google.genai import types
+
+    model_name = os.getenv("GEMINI_MODEL") or _DEFAULT_GEMINI_MODEL
+    g_client = genai.Client(api_key=api_key)
+    response = g_client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=0,
+            max_output_tokens=_LLM_MAX_TOKENS,
+            response_mime_type="application/json",
+        ),
+    )
+    meta = getattr(response, "usage_metadata", None)
+    prompt_toks = int(getattr(meta, "prompt_token_count", 0) or 0)
+    comp_toks = int(getattr(meta, "candidates_token_count", 0) or 0)
+    total_toks = int(getattr(meta, "total_token_count", 0) or (prompt_toks + comp_toks))
+    _THREAD_USAGE.last = {
+        "provider": "gemini",
+        "model": model_name,
+        "prompt_tokens": prompt_toks,
+        "completion_tokens": comp_toks,
+        "total_tokens": total_toks,
+    }
+    return getattr(response, "text", None) or ""
+
+
+def _call_openai_compat(prompt: str, provider: str) -> str:
+    """Call OpenAI or OpenRouter chat completions endpoint via httpx."""
+    if provider == "openrouter":
+        api_key = os.getenv("OPENROUTER_API_KEY")
+        base_url = "https://openrouter.ai/api/v1/chat/completions"
+        model_name = os.getenv("OPENROUTER_MODEL") or _DEFAULT_OPENROUTER_MODEL
+    else:
+        api_key = os.getenv("OPENAI_API_KEY")
+        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
+        model_name = os.getenv("OPENAI_MODEL") or _DEFAULT_OPENAI_MODEL
+
+    if not api_key:
+        raise RuntimeError(f"{provider.upper()}_API_KEY not configured")
+
+    res = httpx.post(
+        base_url,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "max_tokens": _LLM_MAX_TOKENS,
+            "response_format": {"type": "json_object"},
+        },
+        timeout=25.0,
+    )
+    res.raise_for_status()
+    payload = res.json()
+    usage = payload.get("usage") or {}
+    _THREAD_USAGE.last = {
+        "provider": provider,
+        "model": model_name,
+        "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+        "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+        "total_tokens": int(usage.get("total_tokens", 0) or 0),
+    }
+    return payload["choices"][0]["message"]["content"] or ""
+
+
+def get_configured_providers() -> list[str]:
+    """Return list of configured LLM providers in priority order."""
+    available: list[str] = []
+    if client is not None or os.getenv("GROQ_API_KEY"):
+        available.append("groq")
+    if os.getenv("GEMINI_API_KEY"):
+        available.append("gemini")
+    if os.getenv("OPENAI_API_KEY"):
+        available.append("openai")
+    if os.getenv("OPENROUTER_API_KEY"):
+        available.append("openrouter")
+
+    preferred = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    if preferred != "auto" and preferred in available:
+        return [preferred] + [p for p in available if p != preferred]
+    return available
+
+
+def _call_llm_with_provider_fallback(prompt: str) -> str:
+    """Route LLM request across configured providers with automatic failover."""
+    providers = get_configured_providers()
+    if not providers:
+        raise RuntimeError("No LLM API key configured (GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY).")
+
+    last_exc = None
+    for provider in providers:
+        try:
+            if provider == "groq":
+                return _call_groq_with_fallback(prompt)
+            if provider == "gemini":
+                return _call_gemini(prompt)
+            return _call_openai_compat(prompt, provider)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("LLM provider '%s' failed (%s); trying next provider if available.", provider, exc)
+
+    raise last_exc or RuntimeError("All configured LLM providers failed.")
+
+
 def generate_review(
     query: str,
     retrieved_chunks: list[dict],
@@ -100,14 +230,14 @@ def generate_review(
             "overall_quality": "Insufficient code context to review.",
         }
 
-    if client is None:
-        logger.warning("GROQ_API_KEY is not configured; returning static analysis only.")
+    if not get_configured_providers():
+        logger.warning("No LLM API key configured; returning static analysis only.")
         return {
             "summary": {"critical": 0, "high": 0, "medium": 0, "low": 0, "informational": 0},
             "issues": [],
-            "recommendations": ["Configure GROQ_API_KEY to enable AI-assisted review."],
-            "overall_quality": "AI review skipped (GROQ_API_KEY not configured).",
-            "llm_error": "GROQ_API_KEY not configured",
+            "recommendations": ["Configure GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY to enable AI-assisted review."],
+            "overall_quality": "AI review skipped (no LLM API key configured).",
+            "llm_error": "No LLM API key configured",
         }
 
     custom_rules = load_custom_rules()
@@ -188,7 +318,7 @@ Rules:
 
     _THREAD_USAGE.last = None
     try:
-        raw_text = _call_groq_with_fallback(prompt)
+        raw_text = _call_llm_with_provider_fallback(prompt)
         parsed = _extract_json_payload(raw_text)
     except Exception as exc:
         logger.error("LLM review failed: %s", exc)

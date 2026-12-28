@@ -696,6 +696,27 @@ class BugsniffFeaturesTest(unittest.TestCase):
             delete_history(hid_a)
             delete_history(hid_b)
 
+    def test_multi_llm_provider_failover_and_configured_providers(self):
+        from unittest.mock import patch
+        from services.llm_service import _call_llm_with_provider_fallback, get_configured_providers
+
+        with patch.dict(
+            os.environ,
+            {"GROQ_API_KEY": "g-key", "GEMINI_API_KEY": "gem-key", "OPENAI_API_KEY": "oa-key", "LLM_PROVIDER": "gemini"},
+            clear=False,
+        ):
+            providers = get_configured_providers()
+            self.assertEqual(providers[0], "gemini")
+            self.assertIn("groq", providers)
+            self.assertIn("openai", providers)
+
+            with patch("services.llm_service._call_gemini", side_effect=RuntimeError("gemini 429")), patch(
+                "services.llm_service._call_groq_with_fallback", return_value='{"overall_quality":"ok","issues":[]}'
+            ) as mock_groq:
+                out = _call_llm_with_provider_fallback("test prompt")
+                self.assertIn('"overall_quality":"ok"', out)
+                mock_groq.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

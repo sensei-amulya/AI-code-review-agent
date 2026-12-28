@@ -23,7 +23,15 @@ services:
         value: "50"
       - key: CORS_ORIGINS
         sync: false
+      - key: LLM_PROVIDER
+        value: "auto"
       - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
         sync: false
       - key: STRIPE_SECRET_KEY
         sync: false
